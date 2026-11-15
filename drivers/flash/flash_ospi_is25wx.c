@@ -75,53 +75,93 @@ static void hal_event_update(uint32_t event_status, void *user_data)
 	k_event_post(&dev_data->event_f, event_status);
 }
 
-/*
- * Wait for an OSPI transfer event.
- *
- * In normal (thread-context) operation this blocks on the event object,
- * which is signalled from the OSPI ISR.
- *
- * During PM resume after STOP/S2RAM the device is re-initialised from the
- * system PM exit path, which runs with interrupts globally locked. The OSPI
- * ISR can therefore never run, so blocking on the event would deadlock.
- * In that case the transfer is driven to completion by polling the HAL
- * interrupt handler directly.
- */
-static uint32_t flash_ospi_wait_event(const struct device *dev, uint32_t events)
+/* Serialize teardown with an ISR that may still be using the transfer buffers. */
+static void flash_ospi_abort(const struct device *dev)
 {
-	struct alif_flash_ospi_dev_data *dev_data = dev->data;
-	uint32_t match;
+	const struct alif_flash_ospi_config *cfg = dev->config;
+	struct alif_flash_ospi_dev_data *data = dev->data;
+	struct ospi_regs *regs = (struct ospi_regs *)cfg->regs;
+	k_spinlock_key_t key = k_spin_lock(&data->irq_lock);
 
-	if (!dev_data->poll_mode) {
-		return k_event_wait(&dev_data->event_f, events, false, K_FOREVER);
-	}
-
-	do {
-		alif_hal_ospi_irq_handler(dev_data->ospi_handle);
-		match = k_event_wait(&dev_data->event_f, events, false, K_NO_WAIT);
-	} while (match == 0);
-
-	return match;
+	ospi_mask_interrupts(regs);
+	ospi_disable(regs);
+	(void)regs->OSPI_ICR;
+	ospi_control_ss(regs, DT_PROP(OSPI_CTRL_NODE, cs_pin), SPI_SS_STATE_DISABLE);
+	k_spin_unlock(&data->irq_lock, key);
+	k_event_clear(&data->event_f, OSPI_EVENT_TRANSFER_COMPLETE | OSPI_EVENT_DATA_LOST);
 }
 
-static inline int32_t set_cs_pin(HAL_OSPI_Handle_T handle, int activate)
+/* Resume runs with IRQs locked. Limit polling even if kernel ticks stop. */
+static int flash_ospi_wait_event(const struct device *dev, k_timepoint_t deadline)
 {
+	struct alif_flash_ospi_dev_data *data = dev->data;
+	uint32_t events = OSPI_EVENT_TRANSFER_COMPLETE | OSPI_EVENT_DATA_LOST;
+	uint32_t match = 0;
+
+	if (data->poll_mode) {
+		for (uint32_t i = 0; i < OSPI_PM_POLL_LIMIT; i++) {
+			alif_hal_ospi_irq_handler(data->ospi_handle);
+			match = k_event_wait(&data->event_f, events, false, K_NO_WAIT);
+			if (match != 0U || sys_timepoint_expired(deadline)) {
+				break;
+			}
+		}
+	} else {
+		match = k_event_wait(&data->event_f, events, false,
+			sys_timepoint_timeout(deadline));
+	}
+
+	if (match != OSPI_EVENT_TRANSFER_COMPLETE) {
+		flash_ospi_abort(dev);
+		return match == 0U ? -ETIMEDOUT : -EIO;
+	}
+
+	return 0;
+}
+
+static int flash_ospi_set_cs(const struct device *dev, int activate, k_timepoint_t deadline)
+{
+	struct alif_flash_ospi_dev_data *data = dev->data;
+	uint32_t attempts = 0;
 	int ret;
 
 	do {
-		ret = alif_hal_ospi_cs_enable(handle, activate);
-	} while (ret == OSPI_ERR_CTRL_BUSY);
+		ret = alif_hal_ospi_cs_enable(data->ospi_handle, activate);
+		if (ret != OSPI_ERR_CTRL_BUSY) {
+			ret = err_map_alif_hal_to_zephyr(ret);
+			return ret;
+		}
+	} while (!sys_timepoint_expired(deadline) &&
+		 (!data->poll_mode || ++attempts < OSPI_PM_POLL_LIMIT));
 
-	ret = err_map_alif_hal_to_zephyr(ret);
+	if (activate == SLAVE_DE_ACTIVATE) {
+		flash_ospi_abort(dev);
+	}
+	return -ETIMEDOUT;
+}
+
+static int set_cs_pin(const struct device *dev, int activate)
+{
+	k_timepoint_t deadline = sys_timepoint_calc(K_MSEC(OSPI_TRANSFER_TIMEOUT_MS));
+	int ret;
+
+	ret = flash_ospi_set_cs(dev, activate, deadline);
 	return ret;
 }
 
-static int32_t read_status_reg(const struct device *dev, uint8_t command, uint8_t *stat)
+static int32_t read_status_reg(const struct device *dev, uint8_t command, uint8_t *stat,
+			       k_timepoint_t deadline)
 {
+	k_timepoint_t transfer_end = sys_timepoint_calc(K_MSEC(OSPI_TRANSFER_TIMEOUT_MS));
 	int32_t ret;
-	uint32_t event, cmd_buf[2] = {0};
+	uint32_t cmd_buf[2] = {0};
 
 	struct alif_flash_ospi_dev_data *dev_data = dev->data;
+
+	/* A single stalled transfer must not consume the entire chip-erase budget. */
+	if (sys_timepoint_cmp(transfer_end, deadline) < 0) {
+		deadline = transfer_end;
+	}
 
 	dev_data->trans_conf.addr_len = OSPI_ADDR_LENGTH_0_BITS;
 	dev_data->trans_conf.ddr_enable = OSPI_DDR_ENABLE;
@@ -136,30 +176,31 @@ static int32_t read_status_reg(const struct device *dev, uint8_t command, uint8_
 		return ret;
 	}
 
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+	ret = flash_ospi_set_cs(dev, SLAVE_ACTIVATE, deadline);
 	if (ret != 0) {
 		return ret;
 	}
 
 	k_event_clear(&dev_data->event_f, OSPI_EVENT_TRANSFER_COMPLETE | OSPI_EVENT_DATA_LOST);
 
+	if (sys_timepoint_expired(deadline)) {
+		flash_ospi_abort(dev);
+		return -ETIMEDOUT;
+	}
+
 	ret = alif_hal_ospi_transfer(dev_data->ospi_handle, &cmd_buf[0], &cmd_buf[1], 1);
 	if (ret != 0) {
 		ret = err_map_alif_hal_to_zephyr(ret);
+		flash_ospi_set_cs(dev, SLAVE_DE_ACTIVATE, deadline);
 		return ret;
 	}
 
-	event = flash_ospi_wait_event(dev,
-			     OSPI_EVENT_TRANSFER_COMPLETE | OSPI_EVENT_DATA_LOST);
-
-	if (!(event & OSPI_EVENT_TRANSFER_COMPLETE)) {
-		/* De-Select Slave */
-		set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
-		return -EIO;
+	ret = flash_ospi_wait_event(dev, deadline);
+	if (ret != 0) {
+		return ret;
 	}
 
-	/* De-Select Slave */
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+	ret = flash_ospi_set_cs(dev, SLAVE_DE_ACTIVATE, deadline);
 	if (ret != 0) {
 		return ret;
 	}
@@ -169,35 +210,106 @@ static int32_t read_status_reg(const struct device *dev, uint8_t command, uint8_
 }
 
 /*
- * Poll flash status with a sleep between busy responses.
+ * Clear latched flash errors while the device is ready.
  */
-static int flash_ospi_wait_ready(const struct device *dev, k_timeout_t poll_delay)
+static int flash_ospi_clear_flag_status(const struct device *dev)
 {
-	uint8_t val;
+	struct alif_flash_ospi_dev_data *dev_data = dev->data;
+	uint32_t cmd = CMD_CLEAR_FLAG_STATUS;
+	int ret, cs_ret;
+
+	dev_data->trans_conf.frame_size = OSPI_DFS_BITS_16;
+	dev_data->trans_conf.addr_len = OSPI_ADDR_LENGTH_0_BITS;
+	dev_data->trans_conf.wait_cycles = 0;
+
+	ret = alif_hal_ospi_prepare_transfer(dev_data->ospi_handle, &dev_data->trans_conf);
+	if (ret != 0) {
+		ret = err_map_alif_hal_to_zephyr(ret);
+		return ret;
+	}
+
+	ret = set_cs_pin(dev, SLAVE_ACTIVATE);
+	if (ret != 0) {
+		return ret;
+	}
+
+	k_event_clear(&dev_data->event_f, OSPI_EVENT_TRANSFER_COMPLETE | OSPI_EVENT_DATA_LOST);
+	ret = alif_hal_ospi_send(dev_data->ospi_handle, &cmd, 1U);
+	if (ret != 0) {
+		ret = err_map_alif_hal_to_zephyr(ret);
+		goto out;
+	}
+
+	ret = flash_ospi_wait_event(dev, sys_timepoint_calc(K_MSEC(OSPI_TRANSFER_TIMEOUT_MS)));
+	if (ret != 0) {
+		return ret;
+	}
+
+out:
+	cs_ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
+	if (ret == 0) {
+		ret = cs_ret;
+	}
+	return ret;
+}
+
+/*
+ * Poll until ready or the elapsed-time limit expires.
+ */
+static int flash_ospi_poll_ready_status(const struct device *dev, k_timeout_t poll_delay,
+				      uint8_t *val, uint32_t timeout_ms)
+{
+	k_timepoint_t deadline = sys_timepoint_calc(K_MSEC(timeout_ms));
 	int ret;
 
 	do {
-		ret = read_status_reg(dev, CMD_READ_FLAG_STATUS, &val);
+		ret = read_status_reg(dev, CMD_READ_FLAG_STATUS, val, deadline);
 		if (ret != 0) {
 			return ret;
 		}
 
-		if ((val & FLAG_STATUS_ERROR) != 0U) {
-			LOG_ERR("Flash status error [0x%02x]", val);
-			return -EIO;
-		}
-
-		if ((val & FLAG_STATUS_BUSY) != 0U) {
+		if ((*val & FLAG_STATUS_READY) != 0U) {
 			return 0;
 		}
 
-		k_sleep(poll_delay);
+		if (sys_timepoint_expired(deadline)) {
+			return -ETIMEDOUT;
+		}
+
+		k_timeout_t remaining = sys_timepoint_timeout(deadline);
+
+		k_sleep(remaining.ticks < poll_delay.ticks ? remaining : poll_delay);
+		if (sys_timepoint_expired(deadline)) {
+			return -ETIMEDOUT;
+		}
 	} while (true);
+}
+
+/*
+ * Wait for completion and report program or erase errors.
+ */
+static int flash_ospi_wait_ready(const struct device *dev, k_timeout_t poll_delay,
+				 uint32_t timeout_ms)
+{
+	uint8_t val;
+	int ret;
+
+	ret = flash_ospi_poll_ready_status(dev, poll_delay, &val, timeout_ms);
+	if (ret != 0) {
+		return ret;
+	}
+
+	if ((val & FLAG_STATUS_ERROR) != 0U) {
+		LOG_ERR("Flash status error [0x%02x]", val);
+		return -EIO;
+	}
+
+	return 0;
 }
 
 static int set_write_enable(const struct device *dev, int dfs)
 {
-	uint32_t cmd_buf, event;
+	uint32_t cmd_buf;
 	uint8_t val = 0;
 
 	struct alif_flash_ospi_dev_data *dev_data = dev->data;
@@ -216,7 +328,7 @@ static int set_write_enable(const struct device *dev, int dfs)
 	k_event_clear(&dev_data->event_f, OSPI_EVENT_TRANSFER_COMPLETE | OSPI_EVENT_DATA_LOST);
 
 	/*Select Slave*/
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+	ret = set_cs_pin(dev, SLAVE_ACTIVATE);
 	if (ret != 0) {
 		return ret;
 	}
@@ -231,16 +343,13 @@ static int set_write_enable(const struct device *dev, int dfs)
 		return ret;
 	}
 
-	event = flash_ospi_wait_event(dev,
-			     OSPI_EVENT_TRANSFER_COMPLETE | OSPI_EVENT_DATA_LOST);
-	/* Check the Event Status*/
-	if (!(event & OSPI_EVENT_TRANSFER_COMPLETE)) {
-		set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
-		return -EIO;
+	ret = flash_ospi_wait_event(dev, sys_timepoint_calc(K_MSEC(OSPI_TRANSFER_TIMEOUT_MS)));
+	if (ret != 0) {
+		return ret;
 	}
 
 	/*De-Select*/
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+	ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 	if (ret != 0) {
 		return ret;
 	}
@@ -248,11 +357,51 @@ static int set_write_enable(const struct device *dev, int dfs)
 	/* Read Flag status works after switched to Octal-DDR */
 	if (dev_data->ISSI_Flags & FLASH_POWER) {
 		LOG_DBG("read flash status reg");
-		ret = read_status_reg(dev, CMD_READ_STATUS, &val);
+		ret = read_status_reg(dev, CMD_READ_STATUS, &val,
+				      sys_timepoint_calc(K_MSEC(OSPI_STATUS_TIMEOUT_MS)));
 		if ((ret == 0) && ((val & OSPI_FLASH_CMD_READ_STATUS_ERR) == 0)) {
 			return -EIO;
 		}
 	}
+	return ret;
+}
+
+/*
+ * Clear stale errors before enabling a new program or erase operation.
+ */
+static int flash_ospi_prepare_write(const struct device *dev)
+{
+	struct alif_flash_ospi_dev_data *dev_data = dev->data;
+	uint8_t val;
+	int ret;
+
+	dev_data->trans_conf.frame_size = OSPI_DFS_BITS_16;
+	ret = flash_ospi_poll_ready_status(dev, K_USEC(OSPI_STATUS_POLL_INTERVAL_US),
+					&val, OSPI_STATUS_TIMEOUT_MS);
+	if (ret != 0) {
+		return ret;
+	}
+
+	/* Clear stale errors before checking for remaining error flags. */
+	ret = flash_ospi_clear_flag_status(dev);
+	if (ret != 0) {
+		return ret;
+	}
+
+	ret = flash_ospi_poll_ready_status(dev, K_USEC(OSPI_STATUS_POLL_INTERVAL_US),
+						&val, OSPI_STATUS_TIMEOUT_MS);
+	if (ret != 0) {
+		return ret;
+	}
+
+	if ((val & FLAG_STATUS_ERROR) != 0U) {
+		return -EIO;
+	}
+
+	dev_data->trans_conf.addr_len = OSPI_ADDR_LENGTH_0_BITS;
+	dev_data->trans_conf.wait_cycles = 0;
+
+	ret = set_write_enable(dev, OSPI_DFS_BITS_16);
 	return ret;
 }
 
@@ -281,6 +430,7 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 {
 	uint32_t cmd[4], data_cnt, event;
 	uint8_t *data_ptr;
+	uint8_t val;
 	int32_t ret;
 
 	const struct alif_flash_ospi_config *dev_cfg = dev->config;
@@ -298,6 +448,15 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 	ret = k_sem_take(&dev_data->sem, K_MSEC(MAX_SEM_TIMEOUT));
 	if (ret != 0) {
 		return ret;
+	}
+
+	/* Wait for flash readiness before accessing the array. */
+	dev_data->trans_conf.frame_size = OSPI_DFS_BITS_16;
+
+	ret = flash_ospi_poll_ready_status(dev, K_USEC(OSPI_STATUS_POLL_INTERVAL_US),
+					 &val, OSPI_STATUS_TIMEOUT_MS);
+	if (ret != 0) {
+		goto out;
 	}
 
 	LOG_DBG("read address %u length to read %d", (uint32_t) address, length);
@@ -331,7 +490,7 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 			goto out;
 		}
 
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_ACTIVATE);
 		if (ret != 0) {
 			goto out;
 		}
@@ -346,7 +505,7 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 					     cmd, temp_buf, 1);
 		if (ret != 0) {
 			ret = err_map_alif_hal_to_zephyr(ret);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			goto out;
 		}
 
@@ -356,12 +515,12 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 				     false, K_FOREVER);
 		if (!(event & OSPI_EVENT_TRANSFER_COMPLETE)) {
 			LOG_ERR("F-Read: Incomplete Event [%d]", event);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			ret = -EIO;
 			goto out;
 		}
 
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 		if (ret != 0) {
 			goto out;
 		}
@@ -391,7 +550,7 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 	size_t blocks = aligned_len / f_param->write_block_size;
 
 	while (blocks) {
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_ACTIVATE);
 		if (ret != 0) {
 			break;
 		}
@@ -411,7 +570,7 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 		ret = alif_hal_ospi_transfer(dev_data->ospi_handle, cmd, data_ptr, data_cnt);
 		if (ret != 0) {
 			ret = err_map_alif_hal_to_zephyr(ret);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			break;
 		}
 
@@ -421,12 +580,12 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 
 		if (!(event & OSPI_EVENT_TRANSFER_COMPLETE)) {
 			LOG_ERR("F-Read: Incomplete Event [%d]", event);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			ret = -EIO;
 			break;
 		}
 
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 		if (ret != 0) {
 			break;
 		}
@@ -456,7 +615,7 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 			goto out;
 		}
 
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_ACTIVATE);
 		if (ret != 0) {
 			goto out;
 		}
@@ -469,7 +628,7 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 		ret = alif_hal_ospi_transfer(dev_data->ospi_handle, cmd, temp_buf, 1);
 		if (ret != 0) {
 			ret = err_map_alif_hal_to_zephyr(ret);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			goto out;
 		}
 
@@ -478,12 +637,12 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 				     false, K_FOREVER);
 		if (!(event & OSPI_EVENT_TRANSFER_COMPLETE)) {
 			LOG_ERR("F-Read: Incomplete Event [%d]", event);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			ret = -EIO;
 			goto out;
 		}
 
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 		if (ret != 0) {
 			goto out;
 		}
@@ -492,8 +651,10 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 	}
 
 out:
-	/* Force De-Select */
-	set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+	/* Timeout recovery already stopped the transfer. */
+	if (ret != -ETIMEDOUT) {
+		set_cs_pin(dev, SLAVE_DE_ACTIVATE);
+	}
 
 	k_sem_give(&dev_data->sem);
 	return ret;
@@ -556,7 +717,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 			goto out;
 		}
 
-		ret = set_write_enable(dev, OSPI_DFS_BITS_16);
+		ret = flash_ospi_prepare_write(dev);
 		if (ret != 0) {
 			goto out;
 		}
@@ -595,7 +756,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 			goto out;
 		}
 
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_ACTIVATE);
 		if (ret != 0) {
 			goto out;
 		}
@@ -608,7 +769,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 					 dev_data->cmd_buf, 3);
 		if (ret != 0) {
 			ret = err_map_alif_hal_to_zephyr(ret);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			goto out;
 		}
 
@@ -618,18 +779,19 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 				     false, K_FOREVER);
 		if (!(event & OSPI_EVENT_TRANSFER_COMPLETE)) {
 			LOG_ERR("F-Write: Incomplete Event [%d]", event);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			ret = -EIO;
 			goto out;
 		}
 
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 		if (ret != 0) {
 			goto out;
 		}
 
 		/* Wait for flash to complete programming */
-		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_PROGRAM_POLL_INTERVAL_US));
+		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_PROGRAM_POLL_INTERVAL_US),
+					    OSPI_PROGRAM_TIMEOUT_MS);
 		if (ret != 0) {
 			goto out;
 		}
@@ -655,7 +817,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 			break;
 		}
 
-		ret = set_write_enable(dev, OSPI_DFS_BITS_16);
+		ret = flash_ospi_prepare_write(dev);
 		if (ret != 0) {
 			break;
 		}
@@ -705,7 +867,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 			break;
 		}
 
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_ACTIVATE);
 		if (ret != 0) {
 			break;
 		}
@@ -716,7 +878,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 		ret = alif_hal_ospi_send(dev_data->ospi_handle, dev_data->cmd_buf, data_cnt + 2);
 		if (ret != 0) {
 			ret = err_map_alif_hal_to_zephyr(ret);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			break;
 		}
 
@@ -727,7 +889,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 		if (!(event & OSPI_EVENT_TRANSFER_COMPLETE)) {
 			LOG_ERR("F-Write: Incomplete Event [%d]", event);
 			/* De-Select slave */
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			ret = -EIO;
 			break;
 		}
@@ -736,13 +898,14 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 		address += (data_cnt * f_param->write_block_size);
 		cnt -= data_cnt;
 
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 		if (ret != 0) {
 			break;
 		}
 
 		/* Read status until device ready */
-		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_PROGRAM_POLL_INTERVAL_US));
+		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_PROGRAM_POLL_INTERVAL_US),
+					    OSPI_PROGRAM_TIMEOUT_MS);
 
 		if (ret != 0) {
 			break;
@@ -769,7 +932,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 			goto out;
 		}
 
-		ret = set_write_enable(dev, OSPI_DFS_BITS_16);
+		ret = flash_ospi_prepare_write(dev);
 		if (ret != 0) {
 			goto out;
 		}
@@ -809,7 +972,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 			goto out;
 		}
 
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_ACTIVATE);
 		if (ret != 0) {
 			goto out;
 		}
@@ -822,7 +985,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 					 dev_data->cmd_buf, 3);
 		if (ret != 0) {
 			ret = err_map_alif_hal_to_zephyr(ret);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			goto out;
 		}
 
@@ -832,26 +995,29 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 				     false, K_FOREVER);
 		if (!(event & OSPI_EVENT_TRANSFER_COMPLETE)) {
 			LOG_ERR("F-Write: Incomplete Event [%d]", event);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			ret = -EIO;
 			goto out;
 		}
 
-		ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+		ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 		if (ret != 0) {
 			goto out;
 		}
 
 		/* Wait for flash to complete programming */
-		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_PROGRAM_POLL_INTERVAL_US));
+		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_PROGRAM_POLL_INTERVAL_US),
+					    OSPI_PROGRAM_TIMEOUT_MS);
 		if (ret != 0) {
 			goto out;
 		}
 	}
 
 out:
-	/* Force De-Select */
-	set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+	/* Timeout recovery already stopped the transfer. */
+	if (ret != -ETIMEDOUT) {
+		set_cs_pin(dev, SLAVE_DE_ACTIVATE);
+	}
 
 	k_sem_give(&dev_data->sem);
 	return ret;
@@ -872,7 +1038,7 @@ static int erase_chip(const struct device *dev)
 		return ret;
 	}
 
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+	ret = set_cs_pin(dev, SLAVE_ACTIVATE);
 	if (ret != 0) {
 		return ret;
 	}
@@ -885,7 +1051,7 @@ static int erase_chip(const struct device *dev)
 		return ret;
 	}
 
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+	ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 	if (ret != 0) {
 		return ret;
 	}
@@ -908,7 +1074,7 @@ static int erase_sector(const struct device *dev, uint32_t addr)
 		return ret;
 	}
 
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+	ret = set_cs_pin(dev, SLAVE_ACTIVATE);
 	if (ret != 0) {
 		return ret;
 	}
@@ -922,7 +1088,7 @@ static int erase_sector(const struct device *dev, uint32_t addr)
 		return ret;
 	}
 
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+	ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 	if (ret != 0) {
 		return ret;
 	}
@@ -972,7 +1138,7 @@ static int flash_is25wx_ospi_erase(const struct device *dev, off_t addr, size_t 
 			break;
 		}
 
-		ret = set_write_enable(dev, OSPI_DFS_BITS_16);
+		ret = flash_ospi_prepare_write(dev);
 		if (ret != 0) {
 			break;
 		}
@@ -1003,20 +1169,23 @@ static int flash_is25wx_ospi_erase(const struct device *dev, off_t addr, size_t 
 
 		if (!(event & OSPI_EVENT_TRANSFER_COMPLETE)) {
 			LOG_ERR("F-Erase: Incomplete Event [%d]", event);
-			set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+			set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 			ret = -EIO;
 			break;
 		}
 
-		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_ERASE_POLL_INTERVAL_US));
+		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_ERASE_POLL_INTERVAL_US),
+					    OSPI_ERASE_TIMEOUT_MS);
 
 		if (ret != 0) {
 			break;
 		}
 	}
 
-	/* Force De-Select */
-	set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+	/* Timeout recovery already stopped the transfer. */
+	if (ret != -ETIMEDOUT) {
+		set_cs_pin(dev, SLAVE_DE_ACTIVATE);
+	}
 
 	k_sem_give(&dev_data->sem);
 
@@ -1026,7 +1195,6 @@ static int flash_is25wx_ospi_erase(const struct device *dev, off_t addr, size_t 
 static int flash_is25wx_ospi_init(const struct device *dev)
 {
 	int ret, dfs;
-	uint32_t event;
 
 	struct alif_flash_ospi_config *dev_cfg = (struct alif_flash_ospi_config *)dev->config;
 	struct alif_flash_ospi_dev_data *dev_data = (struct alif_flash_ospi_dev_data *)dev->data;
@@ -1108,7 +1276,7 @@ static int flash_is25wx_ospi_init(const struct device *dev)
 	dev_data->trans_conf.addr_len = OSPI_ADDR_LENGTH_24_BITS;
 
 	/* Select Chip */
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+	ret = set_cs_pin(dev, SLAVE_ACTIVATE);
 	if (ret != 0) {
 		return ret;
 	}
@@ -1128,17 +1296,13 @@ static int flash_is25wx_ospi_init(const struct device *dev)
 		return ret;
 	}
 
-	event = flash_ospi_wait_event(dev,
-			     OSPI_EVENT_TRANSFER_COMPLETE | OSPI_EVENT_DATA_LOST);
-
-	if (!(event & OSPI_EVENT_TRANSFER_COMPLETE)) {
-		/* De-Select slave */
-		set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
-		return -EIO;
+	ret = flash_ospi_wait_event(dev, sys_timepoint_calc(K_MSEC(OSPI_TRANSFER_TIMEOUT_MS)));
+	if (ret != 0) {
+		return ret;
 	}
 
 	/* De-Select slave */
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+	ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 	if (ret != 0) {
 		return ret;
 	}
@@ -1188,7 +1352,7 @@ static int flash_is25wx_ospi_init(const struct device *dev)
 	}
 
 	/* Select Chip */
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_ACTIVATE);
+	ret = set_cs_pin(dev, SLAVE_ACTIVATE);
 	if (ret != 0) {
 		return ret;
 	}
@@ -1202,17 +1366,13 @@ static int flash_is25wx_ospi_init(const struct device *dev)
 		return ret;
 	}
 
-	event = flash_ospi_wait_event(dev,
-			     OSPI_EVENT_TRANSFER_COMPLETE | OSPI_EVENT_DATA_LOST);
-
-	if (!(event & OSPI_EVENT_TRANSFER_COMPLETE)) {
-		/* De-Select slave */
-		set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
-		return -EIO;
+	ret = flash_ospi_wait_event(dev, sys_timepoint_calc(K_MSEC(OSPI_TRANSFER_TIMEOUT_MS)));
+	if (ret != 0) {
+		return ret;
 	}
 
 	/* De-Select slave */
-	ret = set_cs_pin(dev_data->ospi_handle, SLAVE_DE_ACTIVATE);
+	ret = set_cs_pin(dev, SLAVE_DE_ACTIVATE);
 	if (ret != 0) {
 		return ret;
 	}
@@ -1382,8 +1542,15 @@ static void flash_is25wx_ospi_isr(const struct device *dev)
 {
 	struct alif_flash_ospi_dev_data *dev_data = (struct alif_flash_ospi_dev_data *)dev->data;
 
-	/* ospi-irq handler */
-	alif_hal_ospi_irq_handler(dev_data->ospi_handle);
+	const struct alif_flash_ospi_config *cfg = dev->config;
+	struct ospi_regs *regs = (struct ospi_regs *)cfg->regs;
+	k_spinlock_key_t key = k_spin_lock(&dev_data->irq_lock);
+
+	/* A pending IRQ may arrive after a timeout masked the peripheral. */
+	if (regs->OSPI_ISR != 0U) {
+		alif_hal_ospi_irq_handler(dev_data->ospi_handle);
+	}
+	k_spin_unlock(&dev_data->irq_lock, key);
 }
 
 PM_DEVICE_DT_DEFINE(OSPI_FLASH_NODE, flash_is25wx_ospi_pm_action);
