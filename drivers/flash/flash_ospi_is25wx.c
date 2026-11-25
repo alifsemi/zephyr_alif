@@ -358,7 +358,7 @@ static int set_write_enable(const struct device *dev, int dfs)
 	if (dev_data->ISSI_Flags & FLASH_POWER) {
 		LOG_DBG("read flash status reg");
 		ret = read_status_reg(dev, CMD_READ_STATUS, &val,
-				      sys_timepoint_calc(K_MSEC(OSPI_STATUS_TIMEOUT_MS)));
+				      sys_timepoint_calc(K_MSEC(OSPI_READY_TIMEOUT_MS)));
 		if ((ret == 0) && ((val & OSPI_FLASH_CMD_READ_STATUS_ERR) == 0)) {
 			return -EIO;
 		}
@@ -376,8 +376,8 @@ static int flash_ospi_prepare_write(const struct device *dev)
 	int ret;
 
 	dev_data->trans_conf.frame_size = OSPI_DFS_BITS_16;
-	ret = flash_ospi_poll_ready_status(dev, K_USEC(OSPI_STATUS_POLL_INTERVAL_US),
-					&val, OSPI_STATUS_TIMEOUT_MS);
+	ret = flash_ospi_poll_ready_status(dev, K_USEC(OSPI_POLL_INTERVAL_US),
+					&val, OSPI_READY_TIMEOUT_MS);
 	if (ret != 0) {
 		return ret;
 	}
@@ -388,8 +388,8 @@ static int flash_ospi_prepare_write(const struct device *dev)
 		return ret;
 	}
 
-	ret = flash_ospi_poll_ready_status(dev, K_USEC(OSPI_STATUS_POLL_INTERVAL_US),
-						&val, OSPI_STATUS_TIMEOUT_MS);
+	ret = flash_ospi_poll_ready_status(dev, K_USEC(OSPI_POLL_INTERVAL_US),
+						&val, OSPI_READY_TIMEOUT_MS);
 	if (ret != 0) {
 		return ret;
 	}
@@ -445,7 +445,7 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 	}
 
 	/* Lock */
-	ret = k_sem_take(&dev_data->sem, K_MSEC(MAX_SEM_TIMEOUT));
+	ret = k_sem_take(&dev_data->sem, K_MSEC(OSPI_LOCK_TIMEOUT_MS));
 	if (ret != 0) {
 		return ret;
 	}
@@ -453,8 +453,8 @@ static int flash_is25wx_ospi_read(const struct device *dev, off_t address, void 
 	/* Wait for flash readiness before accessing the array. */
 	dev_data->trans_conf.frame_size = OSPI_DFS_BITS_16;
 
-	ret = flash_ospi_poll_ready_status(dev, K_USEC(OSPI_STATUS_POLL_INTERVAL_US),
-					 &val, OSPI_STATUS_TIMEOUT_MS);
+	ret = flash_ospi_poll_ready_status(dev, K_USEC(OSPI_POLL_INTERVAL_US),
+					 &val, OSPI_READY_TIMEOUT_MS);
 	if (ret != 0) {
 		goto out;
 	}
@@ -680,7 +680,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 		return -EINVAL;
 	}
 
-	ret = k_sem_take(&dev_data->sem, K_MSEC(MAX_SEM_TIMEOUT));
+	ret = k_sem_take(&dev_data->sem, K_MSEC(OSPI_LOCK_TIMEOUT_MS));
 	if (ret != 0) {
 		return ret;
 	}
@@ -790,7 +790,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 		}
 
 		/* Wait for flash to complete programming */
-		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_PROGRAM_POLL_INTERVAL_US),
+		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_POLL_INTERVAL_US),
 					    OSPI_PROGRAM_TIMEOUT_MS);
 		if (ret != 0) {
 			goto out;
@@ -904,7 +904,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 		}
 
 		/* Read status until device ready */
-		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_PROGRAM_POLL_INTERVAL_US),
+		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_POLL_INTERVAL_US),
 					    OSPI_PROGRAM_TIMEOUT_MS);
 
 		if (ret != 0) {
@@ -1006,7 +1006,7 @@ static int flash_is25wx_ospi_write(const struct device *dev, off_t address, cons
 		}
 
 		/* Wait for flash to complete programming */
-		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_PROGRAM_POLL_INTERVAL_US),
+		ret = flash_ospi_wait_ready(dev, K_USEC(OSPI_POLL_INTERVAL_US),
 					    OSPI_PROGRAM_TIMEOUT_MS);
 		if (ret != 0) {
 			goto out;
@@ -1121,7 +1121,7 @@ static int flash_is25wx_ospi_erase(const struct device *dev, off_t addr, size_t 
 		return -EINVAL;
 	}
 
-	ret = k_sem_take(&dev_data->sem, K_NO_WAIT);
+	ret = k_sem_take(&dev_data->sem, K_MSEC(OSPI_LOCK_TIMEOUT_MS));
 	if (ret != 0) {
 		return ret;
 	}
