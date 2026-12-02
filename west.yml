@@ -149,7 +149,7 @@ manifest:
       groups:
         - hal
     - name: hal_alif
-      revision: 749d3b6f8505abd12d8db2ec0f39df23223db7d1
+      revision: pull/177/head
       path: modules/hal/alif
       remote: alif
       groups:
