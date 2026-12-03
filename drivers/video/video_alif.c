@@ -18,11 +18,15 @@
 #include <zephyr/pm/device.h>
 
 #include <zephyr/logging/log.h>
+#include <string.h>
 LOG_MODULE_REGISTER(CPI, CONFIG_VIDEO_LOG_LEVEL);
 
 #define WORKQ_STACK_SIZE 512
 #define WORKQ_PRIORITY   7
 K_KERNEL_STACK_DEFINE(alif_isr_cb_workq, WORKQ_STACK_SIZE);
+
+/* A JPEG snapshot starts on the first V-SYNC and ends on the second. */
+#define JPEG_FRAME_END_VSYNC 2U
 
 extern size_t fourcc_to_plane_size(uint32_t fourcc, uint8_t plane_id, size_t buffer_size);
 extern int fourcc_to_numplanes(uint32_t fourcc);
@@ -260,8 +264,19 @@ static inline void hw_cam_start_video_capture(const struct device *dev)
 	uintptr_t regs = DEVICE_MMIO_GET(dev);
 
 	data->vsync_count = 0;
+	data->frame_error = false;
 	/* Apply soft reset before starting capture */
 	hw_cam_soft_reset(regs);
+
+	/*
+	 * A JPEG must be captured from its first byte, so start it on the
+	 * V-SYNC rising edge instead of in the middle of a frame.
+	 */
+	if (data->is_jpeg || config->wait_vsync) {
+		sys_set_bits(regs + CAM_CFG, CAM_CFG_WAIT_VSYNC);
+	} else {
+		sys_clear_bits(regs + CAM_CFG, CAM_CFG_WAIT_VSYNC);
+	}
 
 	/* Start video capture. Force snapshot mode for JPEG. */
 	if (data->is_jpeg || config->capture_mode == CPI_CAPTURE_MODE_SNAPSHOT) {
@@ -270,6 +285,97 @@ static inline void hw_cam_start_video_capture(const struct device *dev)
 	} else {
 		sys_write32(CAM_CTRL_FIFO_CLK_SEL | CAM_CTRL_START, regs + CAM_CTRL);
 	}
+}
+
+/*
+ * Length of the JPEG at the start of buf, found by walking its marker
+ * segments to the start of scan and then the entropy-coded data to EOI.
+ * Returns 0 when there is no complete JPEG.
+ */
+static uint32_t alif_cam_jpeg_length(const uint8_t *buf, uint32_t size)
+{
+	bool sos_found = false;
+	uint32_t i = 2;
+
+	if (size < 4U || buf[0] != 0xFF || buf[1] != 0xD8) {
+		return 0;
+	}
+
+	/* Marker segments up to and including SOS. */
+	while (!sos_found && (i + 4U <= size)) {
+		uint8_t marker;
+		uint32_t len;
+
+		if (buf[i] != 0xFF) {
+			return 0;
+		}
+		marker = buf[i + 1U];
+		if (marker == 0xFF) {
+			/* Fill byte before a marker. */
+			i++;
+			continue;
+		}
+		if (marker == 0xD9) {
+			/* EOI before any scan. */
+			return 0;
+		}
+
+		len = ((uint32_t)buf[i + 2U] << 8) | buf[i + 3U];
+		if (len < 2U) {
+			return 0;
+		}
+		i += 2U + len;
+		sos_found = (marker == 0xDA);
+	}
+
+	if (!sos_found) {
+		return 0;
+	}
+
+	/* Entropy-coded data: 0xFF is stuffed as 0xFF 0x00, RSTn may appear. */
+	for (; i + 1U < size; i++) {
+		uint8_t next;
+
+		if (buf[i] != 0xFF) {
+			continue;
+		}
+		next = buf[i + 1U];
+		if (next == 0xD9) {
+			return i + 2U;
+		}
+		if (next != 0x00 && next != 0xFF && (next < 0xD0 || next > 0xD7)) {
+			return 0;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * Set the payload length of a completed JPEG buffer. On entry bytesused is
+ * the area the CPI may write (set at enqueue). The buffer was cleared before
+ * the capture, so only this capture can have written an EOI. A frame with a
+ * capture error or without a complete JPEG is returned with bytesused 0.
+ */
+static enum video_signal_result alif_cam_jpeg_complete(struct video_cam_data *data,
+							struct video_buffer *vbuf)
+{
+	uint32_t capacity = vbuf->bytesused;
+
+	vbuf->bytesused = 0;
+
+	if (data->frame_error) {
+		return VIDEO_BUF_ERROR;
+	}
+
+	(void)sys_cache_data_invd_range(vbuf->buffer, vbuf->size);
+	vbuf->bytesused = alif_cam_jpeg_length(vbuf->buffer, capacity);
+	if (vbuf->bytesused == 0U) {
+		LOG_ERR("Incomplete JPEG frame");
+		return VIDEO_BUF_ERROR;
+	}
+
+	return VIDEO_BUF_DONE;
 }
 
 static int32_t fourcc_to_csi_data_type(uint32_t fourcc)
@@ -404,6 +510,13 @@ static void alif_cam_work_helper(const struct device *dev)
 		/* Update the last-update timestamp of buffer. */
 		vbuf->timestamp = k_uptime_get_32();
 
+		if (data->is_jpeg) {
+			signal_status = alif_cam_jpeg_complete(data, vbuf);
+		} else if (data->frame_error) {
+			vbuf->bytesused = 0;
+			signal_status = VIDEO_BUF_ERROR;
+		}
+
 		/* Move finished buffer to OUT-FIFO. */
 		k_fifo_put(&data->fifo_out, vbuf);
 
@@ -415,7 +528,6 @@ static void alif_cam_work_helper(const struct device *dev)
 			data->curr_vid_buf = 0;
 			data->is_streaming = false;
 			video_stream_stop(config->endpoint_dev);
-			signal_status = VIDEO_BUF_DONE;
 			goto done;
 		}
 
@@ -581,8 +693,15 @@ static int alif_cam_stream_start(const struct device *dev)
 		 * interrupts first so the SW_RESET does not trigger INTR_STOP
 		 * while they are still live, then force-clear BUSY and any
 		 * accumulated interrupt flags before re-enabling below.
+		 * A JPEG snapshot always ends this way: it is stopped at the
+		 * frame-end V-SYNC and stays BUSY waiting for the rest of its
+		 * rows, so it is not worth a warning.
 		 */
-		LOG_WRN("CPI busy at stream_start, forcing SW_RESET to clear");
+		if (data->is_jpeg) {
+			LOG_DBG("CPI busy after JPEG snapshot, applying SW_RESET");
+		} else {
+			LOG_WRN("CPI busy at stream_start, forcing SW_RESET to clear");
+		}
 		hw_disable_interrupts(regs, INTR_VSYNC | INTR_BRESP_ERR | INTR_OUTFIFO_OVERRUN |
 						   INTR_INFIFO_OVERRUN | INTR_STOP);
 
@@ -816,12 +935,20 @@ static int alif_cam_enqueue(const struct device *dev, enum video_endpoint_id ep,
 
 	buf->bytesused = to_read;
 
+	/*
+	 * Clear a JPEG buffer, so the JPEG parser cannot find an EOI left by an
+	 * earlier capture. Clean the cache before the buffer is queued: once it
+	 * is in the IN-FIFO, a capture can be armed into it at any time.
+	 */
+	if (data->is_jpeg) {
+		memset(buf->buffer, 0, buf->size);
+	}
+	(void)sys_cache_data_flush_and_invd_range(buf->buffer, buf->size);
+
 	k_fifo_put(&data->fifo_in, buf);
 
 	LOG_DBG("Enqueued buffer: Addr - 0x%x, size - %d, bytesused - %d",
 		(uint32_t)buf->buffer, buf->size, buf->bytesused);
-
-	(void)sys_cache_data_flush_and_invd_range(buf->buffer, buf->size);
 
 	return 0;
 }
@@ -922,7 +1049,6 @@ static DEVICE_API(video, cam_driver_api) = {
 
 static void alif_video_cam_isr(const struct device *dev)
 {
-	static bool is_not_corrupted_frame = true;
 	struct video_cam_data *data = dev->data;
 	uintptr_t regs = DEVICE_MMIO_GET(dev);
 	uint32_t err_mask = INTR_OUTFIFO_OVERRUN | INTR_INFIFO_OVERRUN | INTR_BRESP_ERR;
@@ -937,37 +1063,7 @@ static void alif_video_cam_isr(const struct device *dev)
 		LOG_DBG("H-SYNC detected.");
 	}
 
-	if (int_st & INTR_VSYNC) {
-		data->vsync_count++;
-		LOG_DBG("V-SYNC detected (count=%u).", data->vsync_count);
-
-		/*
-		 * For JPEG snapshot capture INTR_STOP never fires.
-		 * VSYNC1 = capture-start, VSYNC2 = capture-end (end-of-frame).
-		 *
-		 * cold_start means the CPI was armed before the sensor produced
-		 * its first VSYNC after power-up, so VSYNC1 and VSYNC2 are the
-		 * sensor's first frame pair with no missed warm-up frame.
-		 * Once the frame rate PLL is corrected the threshold can be
-		 * lowered to 1 for cold_start captures to save one full frame
-		 * period.  For now both paths use 2.
-		 */
-		uint8_t vsync_needed = 2;
-
-		if (data->is_jpeg && data->vsync_count >= vsync_needed) {
-			data->cold_start = false;
-			sys_write32(0, regs + CAM_CTRL);
-			if (is_not_corrupted_frame) {
-				LOG_DBG("JPEG frame complete (VSYNC).");
-				k_work_submit_to_queue(&data->cb_workq,
-						       &data->cb_work);
-			} else {
-				data->curr_vid_buf = 0;
-				is_not_corrupted_frame = true;
-			}
-		}
-	}
-
+	/* Errors first, so a frame that ends in this interrupt is checked too. */
 	if (int_st & INTR_BRESP_ERR) {
 		tmp = sys_read32(regs + CAM_AXI_ERR_STAT);
 		LOG_ERR("AXI Error count - %ld, AXI BRESP error code - %ld",
@@ -977,12 +1073,34 @@ static void alif_video_cam_isr(const struct device *dev)
 
 	if (int_st & err_mask) {
 		LOG_ERR("Frame Capture Error. int_st - 0x%08x", int_st);
-		is_not_corrupted_frame = false;
-#if defined(CONFIG_POLL)
-		if (data->signal) {
-			k_poll_signal_raise(data->signal, VIDEO_BUF_ERROR);
+		/* Reported with the buffer when the frame ends. */
+		data->frame_error = true;
+	}
+
+	if (int_st & INTR_VSYNC) {
+		if (data->vsync_count < UINT8_MAX) {
+			data->vsync_count++;
 		}
-#endif /* defined(CONFIG_POLL) */
+		LOG_DBG("V-SYNC detected (count=%u).", data->vsync_count);
+
+		/*
+		 * For JPEG snapshot capture, VSYNC1 = capture-start and
+		 * VSYNC2 = capture-end (end-of-frame). Complete the frame
+		 * only once, on VSYNC2.
+		 *
+		 * cold_start means the CPI was armed before the sensor produced
+		 * its first VSYNC after power-up, so VSYNC1 and VSYNC2 are the
+		 * sensor's first frame pair with no missed warm-up frame.
+		 * Once the frame rate PLL is corrected the threshold can be
+		 * lowered to 1 for cold_start captures to save one full frame
+		 * period.  For now both paths use 2.
+		 */
+		if (data->is_jpeg && data->vsync_count == JPEG_FRAME_END_VSYNC) {
+			data->cold_start = false;
+			sys_write32(0, regs + CAM_CTRL);
+			LOG_DBG("JPEG frame complete (VSYNC).");
+			k_work_submit_to_queue(&data->cb_workq, &data->cb_work);
+		}
 	}
 
 	if (int_st & INTR_STOP) {
@@ -991,15 +1109,15 @@ static void alif_video_cam_isr(const struct device *dev)
 		if (!data->is_streaming) {
 			return;
 		}
-		/* No corruption observed during dumping this frame. */
-		if (is_not_corrupted_frame) {
-			LOG_DBG("Video Capture stopped - frame complete.");
-			k_work_submit_to_queue(&data->cb_workq, &data->cb_work);
-		} else {
-			/* Wait for user to handle corrupted frame capture. */
-			data->curr_vid_buf = 0;
-			is_not_corrupted_frame = true;
+		/* The CPI also raises STOP after a JPEG frame ended on VSYNC2. */
+		if (data->is_jpeg && data->vsync_count >= JPEG_FRAME_END_VSYNC) {
+			LOG_DBG("STOP after JPEG frame end, ignored.");
+			return;
 		}
+		/* A frame with a capture error is returned with an error. */
+		LOG_DBG("Video Capture stopped - frame %s.",
+			data->frame_error ? "corrupted" : "complete");
+		k_work_submit_to_queue(&data->cb_workq, &data->cb_work);
 	}
 }
 
@@ -1242,6 +1360,30 @@ static int alif_video_cam_init(const struct device *dev)
 	return 0;
 }
 
+int alif_cam_restore_pins(const struct device *dev)
+{
+	const struct video_cam_config *config = dev->config;
+
+#ifdef CONFIG_PINCTRL
+	if (config->pcfg != NULL) {
+		int ret = pinctrl_apply_state(config->pcfg, PINCTRL_STATE_DEFAULT);
+
+		/*
+		 * Resume puts this device's pins back, then later devices
+		 * resume and can mux the same pads (AHI trace uses LPCAM
+		 * D1/D2). Call again after cpu_freq_pstate_set() returns.
+		 */
+		if (ret < 0 && ret != -ENOENT) {
+			LOG_ERR("Failed to apply default pinctrl state: %d", ret);
+			return ret;
+		}
+	}
+#else
+	ARG_UNUSED(config);
+#endif
+	return 0;
+}
+
 #if defined(CONFIG_PM_DEVICE)
 
 /**
@@ -1306,30 +1448,6 @@ static int alif_cam_suspend(const struct device *dev)
  * @param dev CPI device struct
  * @return 0 if successful, negative errno otherwise
  */
-int alif_cam_restore_pins(const struct device *dev)
-{
-	const struct video_cam_config *config = dev->config;
-
-#ifdef CONFIG_PINCTRL
-	if (config->pcfg != NULL) {
-		int ret = pinctrl_apply_state(config->pcfg, PINCTRL_STATE_DEFAULT);
-
-		/*
-		 * Resume puts this device's pins back, then later devices
-		 * resume and can mux the same pads (AHI trace uses LPCAM
-		 * D1/D2). Call again after cpu_freq_pstate_set() returns.
-		 */
-		if (ret < 0 && ret != -ENOENT) {
-			LOG_ERR("Failed to apply default pinctrl state: %d", ret);
-			return ret;
-		}
-	}
-#else
-	ARG_UNUSED(config);
-#endif
-	return 0;
-}
-
 static int alif_cam_resume(const struct device *dev)
 {
 	const struct video_cam_config *config = dev->config;

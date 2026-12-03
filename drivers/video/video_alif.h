@@ -145,6 +145,7 @@ struct video_cam_data {
 	bool is_streaming;
 	bool is_jpeg;
 	bool cold_start;  /* true when CPI was armed before sensor first VSYNC */
+	bool frame_error; /* FIFO or AXI error seen during the current frame */
 	uint8_t vsync_count;
 };
 
