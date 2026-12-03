@@ -947,7 +947,8 @@ static int i2c_dw_calc_scl_cnt(uint32_t ic_clk_hz, uint32_t bitrate, uint32_t mi
 		return -EINVAL;
 	}
 
-	period_cycles = (ic_clk_hz + (bitrate / 2U)) / bitrate;
+	/* Round up, so the generated SCL never exceeds the mode's maximum rate. */
+	period_cycles = DIV_ROUND_UP(ic_clk_hz, bitrate);
 	if (period_cycles == 0U) {
 		return -EINVAL;
 	}
@@ -1089,13 +1090,13 @@ static int i2c_dw_runtime_configure(const struct device *dev, uint32_t config)
 	}
 	dw->lcnt = lcnt_val;
 	dw->hcnt = hcnt_val;
-	dw->fs_spklen = spk;
 	/*
-	 * IC_FS_SPKLEN is only writable while the controller is disabled.
-	 * setup() writes it again with the hcnt/lcnt pair.
+	 * IC_FS_SPKLEN is only writable while the controller is disabled, and
+	 * this may run while another thread owns the bus. setup() writes it
+	 * with the hcnt/lcnt pair before each transfer, and resume() after the
+	 * controller is powered again.
 	 */
-	clear_bit_enable_en(reg_base);
-	write_fs_spklen(spk, reg_base);
+	dw->fs_spklen = spk;
 
 	/*
 	 * Clear any interrupts currently waiting in the controller
@@ -1648,6 +1649,8 @@ static int i2c_dw_resume(const struct device *dev)
 	default:
 		return -EINVAL;
 	}
+	/* The controller is still disabled here, so IC_FS_SPKLEN is writable. */
+	write_fs_spklen(dw->fs_spklen, reg_base);
 
 	write_rx_tl(dev_cfg->rx_tl, reg_base);
 	write_tx_tl(dev_cfg->tx_tl, reg_base);

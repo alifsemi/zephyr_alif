@@ -470,6 +470,9 @@ static const struct ov5640_reg init_params_dvp[] = {
 	{0x5025, 0x00},
 	{0x3406, 0x00},
 	{0x3503, 0x01}, /* manual AE (bit0), keep AGC auto */
+	{0x3500, 0x00}, /* AEC bit[19:16] */
+	{0x3501, 0x25}, /* AEC bit[15:8] */
+	{0x3502, 0x80}, /* AEC bit[7:0] */
 	/* SW_PWUP (0x3008=0x02) is intentionally omitted here.
 	 * The sensor stays in power-down until stream_start, which calls
 	 * ov5640_set_stream(true) → SW_PWUP after the CPI is already armed.
@@ -557,13 +560,26 @@ static const struct ov5640_reg dvp_480x272_res_params[] = {
 	{0x3814, 0x31}, {0x3815, 0x31}, {0x3820, 0x47}, {0x3821, 0x01}, {0x4602, 0x01},
 	{0x4603, 0xe0}, {0x4604, 0x01}, {0x4605, 0x10}};
 
+/*
+ * Baseline clock, exposure and VFIFO PCLK control of the DVP modes, as set
+ * by init_params_dvp. Written before every DVP mode table, so a mode or
+ * format that changes them (QSXGA, JPEG) does not leave them changed for the
+ * next mode.
+ */
+static const struct ov5640_reg dvp_baseline_params[] = {
+	{SC_PLL_CTRL1_REG, 0x01}, {SC_PLL_CTRL2_REG, 0x64}, {SC_PLL_CTRL3_REG, 0x11},
+	{SYS_ROOT_DIV_REG, 0x01}, {0x3500, 0x00}, {0x3501, 0x25}, {0x3502, 0x80},
+	{VFIFO_CTRL0C_REG, 0x22}};
+
 /* Initialization sequence for QSXGA resolution (2592x1944) */
 static const struct ov5640_reg dvp_2592x1944_res_params[] = {
 	{0x3800, 0x00}, {0x3801, 0x00}, {0x3802, 0x00}, {0x3803, 0x00}, {0x3804, 0x0a},
 	{0x3805, 0x3f}, {0x3806, 0x07}, {0x3807, 0x9f}, {0x3808, 0x0a}, {0x3809, 0x20},
 	{0x380a, 0x07}, {0x380b, 0x98}, {0x380c, 0x0b}, {0x380d, 0x1c}, {0x380e, 0x07},
 	{0x380f, 0xb0}, {0x3810, 0x00}, {0x3811, 0x10}, {0x3812, 0x00}, {0x3813, 0x04},
-	{0x3814, 0x11}, {0x3815, 0x11}, {0x3820, 0x40}, {0x3821, 0x06}, {0x4602, 0x0a},
+	{0x3814, 0x11}, {0x3815, 0x11},
+	/* Same flip and mirror as the other DVP modes, with binning off. */
+	{0x3820, 0x46}, {0x3821, 0x00}, {0x4602, 0x0a},
 	{0x4603, 0x20}, {0x4604, 0x07}, {0x4605, 0x98},
 	/* PLL: sys_div=1 (0x3035[7:4]=1) gives ~80 ms frames (3× faster than sys_div=3).
 	 * root_div=2 kept (0x3037[4]=1) — removing it caused JPEG SOI miss.
@@ -816,52 +832,29 @@ static int ov5640_set_frmival(const struct device *dev, enum video_endpoint_id e
 	return 0;
 }
 
-static int ov5640_set_fmt(const struct device *dev, enum video_endpoint_id ep,
-			  struct video_format *fmt)
+/* Program the sensor registers for fmt. Returns 0 only if every write succeeded. */
+static int ov5640_apply_fmt(const struct device *dev, enum video_endpoint_id ep,
+			    const struct video_format *fmt,
+			    const struct ov5640_mode_config *modes, size_t array_size_modes)
 {
 	struct ov5640_data *drv_data = dev->data;
 	const struct ov5640_config *cfg = dev->config;
-	int ret, i;
 	struct video_frmival def_frmival;
-	const struct video_format_cap *fmts;
-	const struct ov5640_mode_config *modes;
-	size_t num_fmts;
-	size_t array_size_modes;
-
-	if (ov5640_is_dvp(dev)) {
-		fmts = dvp_fmts;
-		modes = dvp_modes;
-		num_fmts = ARRAY_SIZE(dvp_fmts);
-		array_size_modes = ARRAY_SIZE(dvp_modes);
-	} else {
-		fmts = csi2_fmts;
-		modes = csi2_modes;
-		num_fmts = ARRAY_SIZE(csi2_fmts);
-		array_size_modes = ARRAY_SIZE(csi2_modes);
-	}
-
-	for (i = 0; i < num_fmts; ++i) {
-		if (fmt->pixelformat == fmts[i].pixelformat && fmt->width >= fmts[i].width_min &&
-		    fmt->width <= fmts[i].width_max && fmt->height >= fmts[i].height_min &&
-		    fmt->height <= fmts[i].height_max) {
-			break;
-		}
-	}
-
-	if (i == num_fmts) {
-		LOG_ERR("Unsupported pixel format or resolution");
-		return -ENOTSUP;
-	}
-
-	if (!memcmp(&drv_data->fmt, fmt, sizeof(drv_data->fmt))) {
-		return 0;
-	}
-
-	drv_data->fmt = *fmt;
+	int ret;
+	size_t i;
 
 	/* Set resolution */
 	for (i = 0; i < array_size_modes; i++) {
 		if (fmt->width == modes[i].width && fmt->height == modes[i].height) {
+			if (ov5640_is_dvp(dev)) {
+				ret = ov5640_write_multi_regs(&cfg->i2c, dvp_baseline_params,
+							      ARRAY_SIZE(dvp_baseline_params));
+				if (ret) {
+					LOG_ERR("Unable to restore DVP clock and exposure");
+					return ret;
+				}
+			}
+
 			ret = ov5640_write_multi_regs(&cfg->i2c, modes[i].res_params,
 						      modes[i].array_size_res_params);
 			if (ret) {
@@ -956,12 +949,14 @@ static int ov5640_set_fmt(const struct device *dev, enum video_endpoint_id ep,
 		return ret;
 	}
 
-	/* Disable JPEG when switching to non-JPEG format */
 	if (ov5640_is_dvp(dev)) {
-		ov5640_modify_reg(&cfg->i2c, TIMING_TC_REG21_REG, BIT(5), 0);
-	}
+		/* Disable JPEG when switching to non-JPEG format */
+		ret = ov5640_modify_reg(&cfg->i2c, TIMING_TC_REG21_REG, BIT(5), 0);
+		if (ret) {
+			LOG_ERR("Unable to disable JPEG");
+			return ret;
+		}
 
-	if (ov5640_is_dvp(dev)) {
 		return ov5640_set_fmt_dvp(cfg);
 	}
 
@@ -970,6 +965,61 @@ static int ov5640_set_fmt(const struct device *dev, enum video_endpoint_id ep,
 	def_frmival.numerator = 1;
 
 	return ov5640_set_frmival(dev, ep, &def_frmival);
+}
+
+static int ov5640_set_fmt(const struct device *dev, enum video_endpoint_id ep,
+			  struct video_format *fmt)
+{
+	struct ov5640_data *drv_data = dev->data;
+	int ret, i;
+	const struct video_format_cap *fmts;
+	const struct ov5640_mode_config *modes;
+	size_t num_fmts;
+	size_t array_size_modes;
+
+	if (ov5640_is_dvp(dev)) {
+		fmts = dvp_fmts;
+		modes = dvp_modes;
+		num_fmts = ARRAY_SIZE(dvp_fmts);
+		array_size_modes = ARRAY_SIZE(dvp_modes);
+	} else {
+		fmts = csi2_fmts;
+		modes = csi2_modes;
+		num_fmts = ARRAY_SIZE(csi2_fmts);
+		array_size_modes = ARRAY_SIZE(csi2_modes);
+	}
+
+	for (i = 0; i < num_fmts; ++i) {
+		if (fmt->pixelformat == fmts[i].pixelformat && fmt->width >= fmts[i].width_min &&
+		    fmt->width <= fmts[i].width_max && fmt->height >= fmts[i].height_min &&
+		    fmt->height <= fmts[i].height_max) {
+			break;
+		}
+	}
+
+	if (i == num_fmts) {
+		LOG_ERR("Unsupported pixel format or resolution");
+		return -ENOTSUP;
+	}
+
+	if (!memcmp(&drv_data->fmt, fmt, sizeof(drv_data->fmt))) {
+		return 0;
+	}
+
+	/*
+	 * Forget the cached format while the registers are rewritten, so a
+	 * failure part way is retried instead of matching the cache above.
+	 */
+	memset(&drv_data->fmt, 0, sizeof(drv_data->fmt));
+
+	ret = ov5640_apply_fmt(dev, ep, fmt, modes, array_size_modes);
+	if (ret) {
+		return ret;
+	}
+
+	drv_data->fmt = *fmt;
+
+	return 0;
 }
 
 static int ov5640_get_fmt(const struct device *dev, enum video_endpoint_id ep,
