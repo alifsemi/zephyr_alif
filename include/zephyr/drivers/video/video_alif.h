@@ -171,6 +171,17 @@ size_t fourcc_to_plane_size(uint32_t fourcc, uint8_t plane_id, size_t buffer_siz
 int fourcc_to_numplanes(uint32_t fourcc);
 unsigned int pix_fmt_bpp(uint32_t fourcc);
 
+/**
+ * @brief Re-apply the default CPI pin configuration.
+ *
+ * Another device resuming after a CPU frequency change can remux pads shared
+ * with the camera interface. Call this once all devices have resumed.
+ *
+ * @param dev CPI device.
+ * @return 0 on success, negative errno otherwise.
+ */
+int alif_cam_restore_pins(const struct device *dev);
+
 #ifdef __cplusplus
 }
 #endif
