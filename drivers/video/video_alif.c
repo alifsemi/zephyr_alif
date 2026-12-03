@@ -988,6 +988,17 @@ static void alif_video_cam_isr(const struct device *dev)
 		if (!data->is_streaming) {
 			return;
 		}
+		/*
+		 * A JPEG snapshot completes on the second V-SYNC. A STOP before
+		 * that is the sensor's start-up burst after power-up, not a
+		 * frame: re-arm the capture and wait for the real frame.
+		 */
+		if (data->is_jpeg && data->vsync_count < 2 && is_not_corrupted_frame) {
+			LOG_DBG("Early STOP (vsync_count=%u), re-arming capture.",
+				data->vsync_count);
+			hw_cam_start_video_capture(dev);
+			return;
+		}
 		/* No corruption observed during dumping this frame. */
 		if (is_not_corrupted_frame) {
 			LOG_DBG("Video Capture stopped - frame complete.");
