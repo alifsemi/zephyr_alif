@@ -1,0 +1,162 @@
+/* Copyright (c) 2026 Analog Devices, Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * Non-secure variant of the RTSS-HE board. TF-M runs in the secure state
+ * and Zephyr is built as the non-secure image.
+ *
+ * MRAM (HE region, 2M at 0x80000000), must match the TF-M flash_layout.h:
+ *   0x80000000 - 0x8001ffff  128K  BL2 (MCUboot)
+ *   0x80020000 - 0x8006ffff  320K  TF-M secure image primary slot
+ *   0x80070000 - 0x800effff  512K  Zephyr non-secure image primary slot
+ *   0x800f0000 - 0x800fffff   64K  Zephyr storage (non-secure)
+ *   0x80100000 - 0x8014ffff  320K  TF-M secure image secondary slot
+ *   0x80150000 - 0x801cffff  512K  Zephyr non-secure image secondary slot
+ *   0x801d0000 - 0x801dffff   64K  MCUboot scratch area (reserved)
+ *   0x801e0000 - 0x801fffff  128K  TF-M storage (PS, ITS, OTP/NV counters)
+ *
+ * DTCM (0x20000000, 256K, TGU block size 16K):
+ *   0x20000000 - 0x2000ffff   64K  TF-M secure data
+ *   0x20010000 - 0x2002ffff  128K  Zephyr non-secure data (zephyr,sram)
+ *   0x20030000 - 0x2003ffff   64K  Non-secure DMA window (.alif_ns sections)
+ *
+ * The dtcm node still describes the whole physical DTCM because it is used
+ * for local to global address translation.
+ */
+
+#include "alif_e8_dk_ae822fa0e5597xx0_rtss_he.dts"
+
+/ {
+	chosen {
+		zephyr,code-partition = &slot0_ns_partition;
+		zephyr,sram = &dtcm_ns;
+		zephyr,entropy = &psa_rng;
+	};
+
+	dtcm_ns: memory@20010000 {
+		compatible = "mmio-sram";
+		reg = <0x20010000 DT_SIZE_K(128)>;
+	};
+
+	/* Random numbers come from the TF-M crypto partition */
+	psa_rng: psa-rng {
+		compatible = "zephyr,psa-crypto-rng";
+		status = "okay";
+	};
+};
+
+/* The Secure Enclave TRNG is not used from the non-secure state */
+&rng {
+	status = "disabled";
+};
+
+/*
+ * The power domains are controlled through the Secure Enclave services,
+ * which are not used from the non-secure state.
+ */
+&pd_syst {
+	status = "disabled";
+};
+
+&pd_sse700_aon {
+	status = "disabled";
+};
+
+/delete-node/ &ns;
+
+&{/soc} {
+	ns: ns@20030000 {
+		compatible = "zephyr,memory-region";
+		/* Ensemble TGU Block Size(16KB) Aligned always */
+		reg = <0x20030000 DT_SIZE_K(64)>;
+		zephyr,memory-region = "NON_SECURE0";
+	};
+};
+
+/*
+ * Non-secure MHU pair to the Secure Enclave, for when the SE services are
+ * supported from the non-secure state, see soc/alif/ensemble/Kconfig.
+ */
+&se_service {
+	mhuv2-send-node = <&seservice1s>;
+	mhuv2-recv-node = <&seservice1r>;
+};
+
+/* The first MHU pair to each core is secure only */
+&seservice0r {
+	status = "disabled";
+};
+
+&seservice0s {
+	status = "disabled";
+};
+
+&rtsshp_rtsshe_mhu0_r {
+	status = "disabled";
+};
+
+&rtsshe_rtsshp_mhu0_s {
+	status = "disabled";
+};
+
+&apss_rtsshe_mhu0_r {
+	status = "disabled";
+};
+
+&rtsshe_apss_mhu0_s {
+	status = "disabled";
+};
+
+&mram_storage {
+	/delete-node/ partitions;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		boot_partition: partition@0 {
+			label = "mcuboot";
+			reg = <0x00000000 DT_SIZE_K(128)>;
+			read-only;
+		};
+		slot0_partition: partition@20000 {
+			label = "image-0";
+			reg = <0x00020000 DT_SIZE_K(320)>;
+		};
+		slot0_ns_partition: partition@70000 {
+			label = "image-0-nonsecure";
+			reg = <0x00070000 DT_SIZE_K(512)>;
+		};
+		storage_partition: partition@f0000 {
+			label = "storage";
+			reg = <0x000f0000 DT_SIZE_K(64)>;
+		};
+		slot1_partition: partition@100000 {
+			label = "image-1";
+			reg = <0x00100000 DT_SIZE_K(320)>;
+		};
+		slot1_ns_partition: partition@150000 {
+			label = "image-1-nonsecure";
+			reg = <0x00150000 DT_SIZE_K(512)>;
+		};
+		scratch_partition: partition@1d0000 {
+			label = "image-scratch";
+			reg = <0x001d0000 DT_SIZE_K(64)>;
+		};
+		tfm_ps_partition: partition@1e0000 {
+			label = "tfm-ps";
+			reg = <0x001e0000 DT_SIZE_K(64)>;
+		};
+		tfm_its_partition: partition@1f0000 {
+			label = "tfm-its";
+			reg = <0x001f0000 DT_SIZE_K(48)>;
+		};
+		tfm_otp_partition: partition@1fc000 {
+			label = "tfm-otp";
+			reg = <0x001fc000 DT_SIZE_K(16)>;
+		};
+	};
+};
