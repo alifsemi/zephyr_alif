@@ -7,4 +7,6 @@ board:
     variants:
     - name: 'ns'
       cpucluster: 'rtss_he'
+    - name: 'ns'
+      cpucluster: 'rtss_hp'
   - name: 'ae402fa0e5597xx0'
