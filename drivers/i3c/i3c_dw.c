@@ -2280,12 +2280,12 @@ static int dw_i3c_target_unregister(const struct device *dev, struct i3c_target_
 	return 0;
 }
 
-/* Clocks SCL via GPIO until a stuck target releases SDA. Runs once at boot. */
+/* HDR Exit pattern followed by STOP, only when SDA is stuck low. Runs once at boot. */
 static int dw_i3c_gpio_bus_recovery(const struct device *dev)
 {
 	const struct dw_i3c_config *config = dev->config;
 	int ret = 0;
-	int pulses;
+	int fall;
 
 	if (config->scl_gpio.port == NULL || config->sda_gpio.port == NULL) {
 		return -ENOSYS;
@@ -2307,20 +2307,24 @@ static int dw_i3c_gpio_bus_recovery(const struct device *dev)
 	k_busy_wait(5);
 
 	if (gpio_pin_get_dt(&config->sda_gpio) == 0) {
-		LOG_WRN("%s: SDA stuck low, clocking SCL to recover", dev->name);
+		LOG_WRN("%s: SDA stuck low, sending HDR exit", dev->name);
 
-		for (pulses = 0;
-		     pulses < 9 && gpio_pin_get_dt(&config->sda_gpio) == 0;
-		     pulses++) {
-			gpio_pin_set_dt(&config->scl_gpio, 0);
+		/* SDA starts high, SCL starts low. */
+		gpio_pin_configure_dt(&config->sda_gpio, GPIO_OUTPUT_HIGH);
+		gpio_pin_set_dt(&config->scl_gpio, 0);
+		k_busy_wait(5);
+
+		/* SDA falls four times. SCL stays low the whole time. */
+		for (fall = 0; fall < 4; fall++) {
+			gpio_pin_set_dt(&config->sda_gpio, 0);
 			k_busy_wait(5);
-			gpio_pin_set_dt(&config->scl_gpio, 1);
-			k_busy_wait(5);
+			if (fall < 3) {
+				gpio_pin_set_dt(&config->sda_gpio, 1);
+				k_busy_wait(5);
+			}
 		}
 
-		/* STOP: SDA low while SCL high, then release SDA */
-		gpio_pin_configure_dt(&config->sda_gpio, GPIO_OUTPUT_LOW);
-		k_busy_wait(5);
+		/* STOP: SCL rises, then SDA rises. */
 		gpio_pin_set_dt(&config->scl_gpio, 1);
 		k_busy_wait(5);
 		gpio_pin_set_dt(&config->sda_gpio, 1);
@@ -2328,10 +2332,10 @@ static int dw_i3c_gpio_bus_recovery(const struct device *dev)
 		gpio_pin_configure_dt(&config->sda_gpio, GPIO_INPUT);
 
 		if (gpio_pin_get_dt(&config->sda_gpio) != 1) {
-			LOG_ERR("%s: bus still stuck after %d SCL pulses", dev->name, pulses);
+			LOG_ERR("%s: bus still stuck after HDR exit", dev->name);
 			ret = -EBUSY;
 		} else {
-			LOG_INF("%s: bus recovered after %d SCL pulse(s)", dev->name, pulses);
+			LOG_INF("%s: bus recovered with HDR exit", dev->name);
 		}
 	}
 
