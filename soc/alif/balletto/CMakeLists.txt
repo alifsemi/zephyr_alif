@@ -8,6 +8,8 @@ zephyr_include_directories(common)
 zephyr_sources(common/startup.S)
 zephyr_sources(common/soc_common.c)
 
+add_subdirectory_ifdef(CONFIG_IEEE802154_ALIF_SUPPORT ieee802154)
+
 zephyr_sources_ifdef(CONFIG_HAS_ALIF_POWER_MANAGER
     common/es0_power_manager.c
 )
