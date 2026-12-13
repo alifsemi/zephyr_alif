@@ -104,6 +104,7 @@ config POWER_DOMAIN_ALIF
 	default y
 	depends on DT_HAS_ALIF_POWER_DOMAIN_ENABLED
 	depends on SOC_FAMILY_ENSEMBLE || SOC_FAMILY_BALLETTO
+	depends on HAS_ALIF_SE_SERVICES
 	select DEVICE_DEPS
 	select PM_DEVICE
 	help
