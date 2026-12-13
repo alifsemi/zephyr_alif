@@ -447,6 +447,7 @@ if (CONFIG_BUILD_WITH_TFM)
   set(S_NS_FILE ${CMAKE_BINARY_DIR}/zephyr/tfm_s_zephyr_ns.hex)
   set(S_NS_SIGNED_FILE ${CMAKE_BINARY_DIR}/zephyr/tfm_s_zephyr_ns_signed.hex)
   set(NS_SIGNED_FILE ${CMAKE_BINARY_DIR}/zephyr/zephyr_ns_signed.hex)
+  set(NS_SIGNED_BIN_FILE ${CMAKE_BINARY_DIR}/zephyr/zephyr_ns_signed.bin)
   set(S_SIGNED_FILE ${CMAKE_BINARY_DIR}/zephyr/tfm_s_signed.hex)
 
   if (CONFIG_TFM_USE_NS_APP)
@@ -505,6 +506,8 @@ if (CONFIG_BUILD_WITH_TFM)
     #Create and sign for concatenated binary image, should align with the TF-M BL2
     set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
       COMMAND ${sign_cmd_ns}
+      COMMAND ${CMAKE_OBJCOPY} --input-target=ihex --output-target=binary
+        ${NS_SIGNED_FILE} ${NS_SIGNED_BIN_FILE}
       COMMAND ${sign_cmd_s}
 
       COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_BASE}/scripts/build/mergehex.py
@@ -517,6 +520,7 @@ if (CONFIG_BUILD_WITH_TFM)
     set_property(GLOBAL APPEND PROPERTY extra_post_build_byproducts
       ${S_SIGNED_FILE}
       ${NS_SIGNED_FILE}
+      ${NS_SIGNED_BIN_FILE}
       ${MERGED_FILE}
     )
   endif()
