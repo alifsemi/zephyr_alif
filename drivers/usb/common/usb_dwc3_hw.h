@@ -352,10 +352,9 @@ typedef struct {     /*!< (@ 0x48200000) USB Structure */
 #define USB_DEPCMD_EP0_OUT_PAR1                          0x00000500
 #define USB_DEPCMD_EP0_OUT_PAR0                          0x00000200
 
-/* Define DWC3 USB device control endpoint ep1-in command configuration config values */
-
-#define USB_DEPCMD_EP1_IN_PAR1                           0x06000500
-#define USB_DEPCMD_EP1_IN_PAR0                           0x00000200
+/* Define DWC3 USB device control endpoint ep0-in command configuration config values */
+#define USB_DEPCMD_EP0_IN_PAR1                           0x02000500
+#define USB_DEPCMD_EP0_IN_PAR0                           0x00000200
 
 /* Define DWC3 USB device endpoint command config for ep/0/1/2/3/in/out */
 #define USB_DEPCMD_EP_XFERCFG_PAR0                       0x00000001

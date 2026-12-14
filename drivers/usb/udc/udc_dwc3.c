@@ -1946,11 +1946,11 @@ static uint32_t udc_dwc3_device_init(udc_dwc3_driver_t *drv)
 		return ret;
 	}
 	udc_dwc3_restore_suspend_state(drv);
-	/* Check usb2phy config before issuing DEPCMD for EP1 IN */
+	/* Check usb2phy config before issuing DEPCMD for EP0 IN */
 	udc_dwc3_disable_phy_suspend(drv);
-	/* Issuing DEPCFG Command to ep_resource[1] (for EP 1 IN/CONTROL/) */
-	drv->regs->USB_ENDPNT_CMD[1].DEPCMDPAR1 = USB_DEPCMD_EP1_IN_PAR1;
-	drv->regs->USB_ENDPNT_CMD[1].DEPCMDPAR0 = USB_DEPCMD_EP1_IN_PAR0;
+	/* Issuing DEPCFG Command to ep_resource[1] (for EP 0 IN/CONTROL/) */
+	drv->regs->USB_ENDPNT_CMD[1].DEPCMDPAR1 = USB_DEPCMD_EP0_IN_PAR1;
+	drv->regs->USB_ENDPNT_CMD[1].DEPCMDPAR0 = USB_DEPCMD_EP0_IN_PAR0;
 	drv->regs->USB_ENDPNT_CMD[1].DEPCMD = USB_DEPCMD_SETEPCONFIG | USB_DEPCMD_CMDACT;
 	ret = wait_for_depcmd_completion(drv, 1);
 	if (ret) {
