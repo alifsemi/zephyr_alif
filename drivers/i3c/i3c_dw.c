@@ -178,10 +178,19 @@ LOG_MODULE_REGISTER(i3c_dw, CONFIG_I3C_DW_LOG_LEVEL);
 #define DATA_BUFFER_STATUS_LEVEL_RX(x) (((x) & GENMASK(23, 16)) >> 16)
 #define DATA_BUFFER_STATUS_LEVEL_TX(x) ((x) & GENMASK(7, 0))
 
-#define PRESENT_STATE                0x54
-#define PRESENT_STATE_CURRENT_MASTER BIT(2)
-#define PRESENT_STATE_CM_TFR_STS(x)   (((x) & GENMASK(13, 8)) >> 8)
-#define PRESENT_STATE_CONTROLLER_IDLE BIT(28)
+#define PRESENT_STATE                            0x54
+#define PRESENT_STATE_CURRENT_MASTER             BIT(2)
+#define PRESENT_STATE_CM_TFR_STS(x)              (((x) & GENMASK(13, 8)) >> 8)
+#define PRESENT_STATE_CM_TFR_STS_CONTROLLER_HALT 0x0fU
+#define PRESENT_STATE_CM_TFR_STS_TARGET_HALT     0x06U
+#define PRESENT_STATE_CONTROLLER_IDLE            BIT(28)
+
+/* One I2C byte plus STOP at 100 kHz, with margin. Queue reset is a few cycles. */
+#define DW_I3C_HALT_TIMEOUT_US        1000
+#define DW_I3C_RESET_TIMEOUT_US       1000
+
+#define DW_I3C_QUEUE_RESET                                                                         \
+	(RESET_CTRL_RX_FIFO | RESET_CTRL_TX_FIFO | RESET_CTRL_RESP_QUEUE | RESET_CTRL_CMD_QUEUE)
 
 #define CCC_DEVICE_STATUS          0x58
 #define DEVICE_ADDR_TABLE_POINTER  0x5c
@@ -364,6 +373,7 @@ struct dw_i3c_cmd {
 struct dw_i3c_xfer {
 	int32_t ret;
 	uint32_t ncmds;
+	bool completed;
 	struct dw_i3c_cmd cmds[DW_I3C_MAX_CMD_BUF_SIZE];
 };
 
@@ -553,12 +563,113 @@ static void read_ibi_fifo(const struct device *dev, uint8_t *buf, int32_t nbytes
 }
 #endif
 
+static void dw_i3c_xfer_reset(struct dw_i3c_xfer *xfer)
+{
+	memset(xfer, 0, sizeof(*xfer));
+	/* Block completion until start_xfer() has queued the new commands. */
+	xfer->completed = true;
+}
+
+static bool dw_i3c_is_controller(const struct device *dev)
+{
+	const struct dw_i3c_config *config = dev->config;
+
+	return (sys_read32(config->regs + PRESENT_STATE) & PRESENT_STATE_CURRENT_MASTER) != 0U;
+}
+
+static bool dw_i3c_is_halted(const struct device *dev)
+{
+	const struct dw_i3c_config *config = dev->config;
+	uint32_t state = sys_read32(config->regs + PRESENT_STATE);
+	uint32_t halt;
+
+	if ((state & PRESENT_STATE_CURRENT_MASTER) != 0U) {
+		halt = PRESENT_STATE_CM_TFR_STS_CONTROLLER_HALT;
+	} else {
+		halt = PRESENT_STATE_CM_TFR_STS_TARGET_HALT;
+	}
+
+	return PRESENT_STATE_CM_TFR_STS(state) == halt;
+}
+
+static bool dw_i3c_is_idle(const struct device *dev)
+{
+	const struct dw_i3c_config *config = dev->config;
+	uint32_t state = sys_read32(config->regs + PRESENT_STATE);
+
+	if ((state & PRESENT_STATE_CURRENT_MASTER) != 0U) {
+		return (state & PRESENT_STATE_CONTROLLER_IDLE) != 0U;
+	}
+
+	return PRESENT_STATE_CM_TFR_STS(state) == 0U;
+}
+
+static void dw_i3c_discard_responses(const struct device *dev)
+{
+	const struct dw_i3c_config *config = dev->config;
+	uint32_t nresp;
+
+	nresp = QUEUE_STATUS_LEVEL_RESP(sys_read32(config->regs + QUEUE_STATUS_LEVEL));
+	while (nresp > 0U) {
+		(void)sys_read32(config->regs + RESPONSE_QUEUE_PORT);
+		nresp--;
+	}
+}
+
+static int dw_i3c_flush_queues(const struct device *dev)
+{
+	const struct dw_i3c_config *config = dev->config;
+
+	sys_write32(DW_I3C_QUEUE_RESET, config->regs + RESET_CTRL);
+	if (!WAIT_FOR((sys_read32(config->regs + RESET_CTRL) & DW_I3C_QUEUE_RESET) == 0U,
+		      DW_I3C_RESET_TIMEOUT_US, k_busy_wait(1))) {
+		LOG_ERR("%s: queue flush timed out", dev->name);
+		return -ETIMEDOUT;
+	}
+
+	return 0;
+}
+
+static void dw_i3c_write_resume(const struct device *dev)
+{
+	const struct dw_i3c_config *config = dev->config;
+
+	sys_write32(sys_read32(config->regs + DEVICE_CTRL) | DEV_CTRL_RESUME,
+		    config->regs + DEVICE_CTRL);
+}
+
+static void dw_i3c_resume_if_halted(const struct device *dev)
+{
+	const struct dw_i3c_config *config = dev->config;
+	uint32_t state;
+
+	if (!WAIT_FOR(dw_i3c_is_halted(dev), DW_I3C_HALT_TIMEOUT_US, k_busy_wait(1))) {
+		if (dw_i3c_is_idle(dev)) {
+			return;
+		}
+
+		state = sys_read32(config->regs + PRESENT_STATE);
+		LOG_WRN("%s: not halted after error (state 0x%08x)", dev->name, state);
+		return;
+	}
+
+	if (dw_i3c_flush_queues(dev) != 0) {
+		return;
+	}
+
+	dw_i3c_write_resume(dev);
+}
+
 /**
  * @brief End the I3C transfer and process responses.
  *
  * This function is responsible for ending the I3C transfer on the specified
  * I3C device. It processes the responses received from the I3C bus, updating the
  * status and error information in the transfer structure.
+ *
+ * In controller mode the error interrupt is raised before the halt state is
+ * reached, so this function does not write RESUME. The waiting thread does that
+ * once PRESENT_STATE shows halt.
  *
  * @param dev Pointer to the I3C device structure.
  */
@@ -570,8 +681,20 @@ static void dw_i3c_end_xfer(const struct device *dev)
 	struct dw_i3c_cmd *cmd;
 	uint32_t nresp, resp, rx_data;
 	int32_t i, j, k, ret = 0;
+	bool controller;
+
+	controller = dw_i3c_is_controller(dev);
+	if (controller && xfer->completed) {
+		dw_i3c_discard_responses(dev);
+		return;
+	}
 
 	nresp = QUEUE_STATUS_LEVEL_RESP(sys_read32(config->regs + QUEUE_STATUS_LEVEL));
+	if (controller && (nresp == 0U)) {
+		/* Error IRQ beat the response word. The response IRQ completes it. */
+		return;
+	}
+
 	for (i = 0; i < nresp; i++) {
 		uint8_t tid;
 
@@ -635,12 +758,15 @@ static void dw_i3c_end_xfer(const struct device *dev)
 	}
 	xfer->ret = ret;
 
-	if (ret < 0) {
-		sys_write32(RESET_CTRL_RX_FIFO | RESET_CTRL_TX_FIFO | RESET_CTRL_RESP_QUEUE |
-			    RESET_CTRL_CMD_QUEUE,
-			    config->regs + RESET_CTRL);
-		sys_write32(sys_read32(config->regs + DEVICE_CTRL) | DEV_CTRL_RESUME,
-			    config->regs + DEVICE_CTRL);
+	/*
+	 * Slave has no waiting thread, so the halt check runs here.
+	 * Master resumes from dw_i3c_wait_xfer() after the same check.
+	 */
+	if ((ret < 0) && !controller) {
+		dw_i3c_resume_if_halted(dev);
+	}
+	if (controller) {
+		xfer->completed = true;
 	}
 	k_sem_give(&data->sem_xfer);
 }
@@ -663,6 +789,13 @@ static void start_xfer(const struct device *dev)
 	int32_t i;
 
 	present_state = sys_read32(config->regs + PRESENT_STATE);
+
+	if ((present_state & PRESENT_STATE_CURRENT_MASTER) != 0U) {
+		/* Drop a stale response, then allow this transfer to complete. */
+		dw_i3c_discard_responses(dev);
+		k_sem_reset(&data->sem_xfer);
+		xfer->completed = false;
+	}
 
 	/* Push data to TXFIFO */
 	for (i = 0; i < xfer->ncmds; i++) {
@@ -687,6 +820,31 @@ static void start_xfer(const struct device *dev)
 		}
 		sys_write32(cmd->cmd_lo, config->regs + COMMAND_QUEUE_PORT);
 	}
+}
+
+static int dw_i3c_wait_xfer(const struct device *dev)
+{
+	struct dw_i3c_data *data = dev->data;
+	int ret;
+
+	ret = k_sem_take(&data->sem_xfer, K_MSEC(1000));
+	if (ret != 0) {
+		LOG_ERR("%s: Semaphore err (%d)", dev->name, ret);
+		/*
+		 * The completion was lost, or the controller halted without a response.
+		 * Recover before releasing the bus lock so the next transfer can run.
+		 */
+		data->xfer.completed = true;
+		dw_i3c_resume_if_halted(dev);
+		k_sem_reset(&data->sem_xfer);
+		return ret;
+	}
+
+	if (data->xfer.ret < 0) {
+		dw_i3c_resume_if_halted(dev);
+	}
+
+	return 0;
 }
 
 /**
@@ -799,7 +957,7 @@ static int dw_i3c_xfers(const struct device *dev, struct i3c_device_desc *target
 		return ret;
 	}
 
-	memset(xfer, 0, sizeof(struct dw_i3c_xfer));
+	dw_i3c_xfer_reset(xfer);
 
 	xfer->ncmds = num_msgs;
 	xfer->ret = -1;
@@ -912,9 +1070,8 @@ static int dw_i3c_xfers(const struct device *dev, struct i3c_device_desc *target
 
 	start_xfer(dev);
 
-	ret = k_sem_take(&data->sem_xfer, K_MSEC(1000));
-	if (ret) {
-		LOG_ERR("%s: Semaphore err (%d)", dev->name, ret);
+	ret = dw_i3c_wait_xfer(dev);
+	if (ret != 0) {
 		goto error;
 	}
 
@@ -988,7 +1145,7 @@ static int dw_i3c_i2c_transfer(const struct device *dev, struct i3c_i2c_device_d
 		return ret;
 	}
 
-	memset(xfer, 0, sizeof(struct dw_i3c_xfer));
+	dw_i3c_xfer_reset(xfer);
 
 	xfer->ncmds = num_msgs;
 	xfer->ret = -1;
@@ -1028,9 +1185,8 @@ static int dw_i3c_i2c_transfer(const struct device *dev, struct i3c_i2c_device_d
 
 	start_xfer(dev);
 
-	ret = k_sem_take(&data->sem_xfer, K_MSEC(1000));
-	if (ret) {
-		LOG_ERR("%s: Semaphore err (%d)", dev->name, ret);
+	ret = dw_i3c_wait_xfer(dev);
+	if (ret != 0) {
 		goto error;
 	}
 
@@ -1754,7 +1910,7 @@ static int dw_i3c_do_ccc(const struct device *dev, struct i3c_ccc_payload *paylo
 		return ret;
 	}
 
-	memset(xfer, 0, sizeof(struct dw_i3c_xfer));
+	dw_i3c_xfer_reset(xfer);
 	xfer->ret = -1;
 
 	/* in the case of multiple targets in a CCC, each command queue must have the same CCC ID
@@ -1825,9 +1981,8 @@ static int dw_i3c_do_ccc(const struct device *dev, struct i3c_ccc_payload *paylo
 
 	start_xfer(dev);
 
-	ret = k_sem_take(&data->sem_xfer, K_MSEC(1000));
-	if (ret) {
-		LOG_ERR("%s: Semaphore err (%d)", dev->name, ret);
+	ret = dw_i3c_wait_xfer(dev);
+	if (ret != 0) {
 		goto error;
 	}
 
@@ -1963,7 +2118,7 @@ static int dw_i3c_do_daa(const struct device *dev)
 		LOG_ERR("%s: Mutex err (%d)", dev->name, ret);
 		return ret;
 	}
-	memset(xfer, 0, sizeof(struct dw_i3c_xfer));
+	dw_i3c_xfer_reset(xfer);
 
 	xfer->ncmds = 1;
 	xfer->ret = -1;
@@ -1975,9 +2130,8 @@ static int dw_i3c_do_daa(const struct device *dev)
 		      COMMAND_PORT_CMD(I3C_CCC_ENTDAA) | COMMAND_PORT_ADDR_ASSGN_CMD;
 
 	start_xfer(dev);
-	ret = k_sem_take(&data->sem_xfer, K_MSEC(1000));
-	if (ret) {
-		LOG_ERR("%s: Semaphore err (%d)", dev->name, ret);
+	ret = dw_i3c_wait_xfer(dev);
+	if (ret != 0) {
 		k_mutex_unlock(&data->mt);
 		return ret;
 	}
@@ -2217,7 +2371,7 @@ static int dw_i3c_target_tx_write(const struct device *dev, uint8_t *buf, uint16
 
 	if ((hdr_mode == 0) || (hdr_mode & data->common.ctrl_config.supported_hdr)) {
 		/* Write to CMD */
-		memset(xfer, 0, sizeof(struct dw_i3c_xfer));
+		dw_i3c_xfer_reset(xfer);
 		xfer->ncmds = 1;
 
 		/* TODO: write_tx_fifo needs to check that the fifo doesn't fill up */
