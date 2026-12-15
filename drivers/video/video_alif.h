@@ -143,6 +143,12 @@ struct video_cam_data {
 	struct k_poll_signal *signal;
 	struct video_format current_format;
 	bool is_streaming;
+	bool is_jpeg;
+	bool cold_start;  /* first capture of the stream not completed yet */
+	bool frame_error; /* FIFO or AXI error seen during the current frame */
+	bool jpeg_row_stop; /* JPEG capture stopped at the buffer row limit */
+	uint8_t vsync_count;
+	uint8_t early_stops; /* start-up STOPs re-armed in this stream */
 };
 
 #endif /* _VIDEO_ALIF_H_ */
