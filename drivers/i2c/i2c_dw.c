@@ -864,17 +864,17 @@ static uint32_t i2c_dw_get_clock_frequency(const struct device *dev)
 		ret = clock_control_get_rate(rom->clk_dev, rom->clk_id, &clock_freq);
 		if (ret != 0) {
 			LOG_ERR("Failed to get clock frequency: %d", ret);
-			return -EINVAL;
+			return 0;
 		}
-		return (clock_freq / 1000000);
+		return clock_freq;
 	}
 
 	/* Use default clock speed if no clock control available */
-	return CONFIG_I2C_DW_CLOCK_SPEED;
+	return CONFIG_I2C_DW_CLOCK_SPEED * 1000000U;
 #else
 	/* Use default clock speed if no clock control available */
-	/* CONFIG_I2C_DW_CLOCK_SPEED is already in MHz */
-	return CONFIG_I2C_DW_CLOCK_SPEED;
+	/* CONFIG_I2C_DW_CLOCK_SPEED is configured in MHz */
+	return CONFIG_I2C_DW_CLOCK_SPEED * 1000000U;
 #endif
 }
 
@@ -887,20 +887,25 @@ static int i2c_dw_runtime_configure(const struct device *dev, uint32_t config)
 	uint32_t hcnt_val = 0U;
 	uint32_t rc = 0U;
 	uint32_t reg_base = get_regs(dev);
-	uint32_t clock_freq;
+	uint32_t clock_hz = i2c_dw_get_clock_frequency(dev);
+	uint32_t clock_freq = clock_hz / 1000000U; /* SDK fast/high-speed timing */
+
+	if (!clock_hz) {
+		return -EIO;
+	}
 
 	dw->app_config = config;
-
-	/* Get the actual clock frequency from clock control */
-	clock_freq = i2c_dw_get_clock_frequency(dev);
-
-	/* Make sure we have a supported speed for the DesignWare model */
-	/* and have setup the clock frequency and speed mode */
 	switch (I2C_SPEED_GET(dw->app_config)) {
-	case I2C_SPEED_STANDARD:
-		lcnt_val = I2C_STD_LCNT(clock_freq) + rom->lcnt_offset;
-		hcnt_val = I2C_STD_HCNT(clock_freq) + rom->hcnt_offset;
+	case I2C_SPEED_STANDARD: {
+		/* The scaled PCLK need not be a whole MHz. Budget at least one
+		 * full 10 us period before controller and pad delays are added.
+		 */
+		uint32_t half_period = DIV_ROUND_UP(clock_hz, 200000U);
+
+		lcnt_val = half_period + rom->lcnt_offset;
+		hcnt_val = half_period + rom->hcnt_offset;
 		break;
+	}
 	case I2C_SPEED_FAST:
 		lcnt_val = I2C_FS_LCNT(clock_freq) + rom->lcnt_offset;
 		hcnt_val = I2C_FS_HCNT(clock_freq) + rom->hcnt_offset;
