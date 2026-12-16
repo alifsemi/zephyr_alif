@@ -104,7 +104,8 @@
 		reg = <0x43005000 0x1000>;
 		clocks    = <&clockctrl ALIF_LPI2C1_CLK>;
 		pinctrl-0 = <&pinctrl_lpi2c1>;
-		pinctrl-names = "default";
+		pinctrl-1 = <&pinctrl_lpi2c1_recovery>;
+		pinctrl-names = "default", "recovery";
 		interrupt-parent = <&nvic>;
 		interrupts = <51 ALIF_DEFAULT_IRQ_PRIORITY>;
 		tx_threshold = <16>;

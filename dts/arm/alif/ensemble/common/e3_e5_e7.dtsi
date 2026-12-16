@@ -156,8 +156,9 @@
 		#size-cells = <0>;
 		reg = <0x49012000 0x1000>;
 		pinctrl-0 = <&pinctrl_i2c2>;
-		pinctrl-1 = <&pinctrl_i2c2_sleep>;
-		pinctrl-names = "default", "sleep";
+		pinctrl-1 = <&pinctrl_i2c2_recovery>;
+		pinctrl-2 = <&pinctrl_i2c2_sleep>;
+		pinctrl-names = "default", "recovery", "sleep";
 		interrupt-parent = <&nvic>;
 		interrupts = <134 ALIF_DEFAULT_IRQ_PRIORITY>;
 		tx_threshold = <16>;
@@ -183,8 +184,9 @@
 		#size-cells = <0>;
 		reg = <0x49013000 0x1000>;
 		pinctrl-0 = <&pinctrl_i2c3>;
-		pinctrl-1 = <&pinctrl_i2c3_sleep>;
-		pinctrl-names = "default", "sleep";
+		pinctrl-1 = <&pinctrl_i2c3_recovery>;
+		pinctrl-2 = <&pinctrl_i2c3_sleep>;
+		pinctrl-names = "default", "recovery", "sleep";
 		interrupt-parent = <&nvic>;
 		interrupts = <135 ALIF_DEFAULT_IRQ_PRIORITY>;
 		tx_threshold = <16>;

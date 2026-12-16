@@ -10,7 +10,9 @@
 
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/drivers/clock_control.h>
+#include <zephyr/drivers/gpio.h>
 #include <stdbool.h>
+
 
 #define DT_DRV_COMPAT snps_designware_i2c
 
@@ -148,6 +150,8 @@ struct i2c_dw_rom_config {
 
 #if defined(CONFIG_PINCTRL)
 	const struct pinctrl_dev_config *pcfg;
+	struct gpio_dt_spec scl_gpio;
+	struct gpio_dt_spec sda_gpio;
 #endif
 #if defined(CONFIG_RESET)
 	const struct reset_dt_spec reset;
