@@ -1490,7 +1490,7 @@ static int pdm_pm_action(const struct device *dev, enum pm_device_action action)
 #define PDM_INIT(n)                                                                                \
 	PINCTRL_DT_INST_DEFINE(n);                                                                 \
 	static void pdm_irq_config_##n(void);                                                      \
-	static struct pdm_data dmic_alif_pdm_data = {                                              \
+	static struct pdm_data dmic_alif_pdm_data_##n = {                                          \
 		.bypass_iir_filter = DT_INST_PROP(n, bypass_iir_filter),                           \
 	};                                                                                         \
 	static const struct pdm_config dmic_alif_pdm_cfg_##n = {                                   \
@@ -1541,7 +1541,7 @@ static int pdm_pm_action(const struct device *dev, enum pm_device_action action)
 			    irq_enable(DT_INST_IRQ_BY_NAME(n, audio_det_intr, irq));))             \
 	}                                                                                          \
 	PM_DEVICE_DT_INST_DEFINE(n, pdm_pm_action);                                                \
-	DEVICE_DT_INST_DEFINE(n, pdm_initialize, PM_DEVICE_DT_INST_GET(n), &dmic_alif_pdm_data,    \
+	DEVICE_DT_INST_DEFINE(n, pdm_initialize, PM_DEVICE_DT_INST_GET(n), &dmic_alif_pdm_data_##n,\
 			      &dmic_alif_pdm_cfg_##n, POST_KERNEL,                                 \
 			      CONFIG_AUDIO_DMIC_INIT_PRIORITY, &dmic_alif_pdm_api);
 
