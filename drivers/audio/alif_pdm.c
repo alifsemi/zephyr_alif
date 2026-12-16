@@ -52,14 +52,25 @@ struct pdm_data {
 	uint32_t record_data;
 	uint32_t bytes_got;
 	uint32_t overrun_count;
+	uint32_t last_ovf_log_ms;       /* rate-limits the overflow warning       */
 	uint8_t bypass_iir_filter;
 	struct pdm_block queue_data[MAX_QUEUE_LEN];
 	uint16_t data[MAX_NUM_CHANNELS * MAX_DATA_ITEMS];
 
 #ifdef CONFIG_ALIF_PDM_USE_DMA
 	uint8_t __aligned(4) dma_mcode[PDM_DMA_MCODE_SIZE];
+	/* dual-microcode: prebuild next block program in the other slot. */
+	uint8_t __aligned(4) dma_mcode_b[PDM_DMA_MCODE_SIZE];
+	uint32_t dma_mcode_len;
+	uint32_t dma_mcode_b_len;
 	uint32_t n_samples;
 	uint32_t compacted_block_size;
+
+	/* Dual-microcode: two programs alternate. The completion callback
+	 * starts the slot that was built ahead, then rebuilds the free slot.
+	 */
+	uint8_t dual_active;            /* mcode slot currently running (0/1)     */
+	uint8_t *dual_buf[2];           /* PCM buffer for each mcode slot         */
 #endif
 };
 
@@ -188,6 +199,12 @@ static void pdm_classify_channels(uint8_t channel_map,
 	out->active_pair_mask = apm;
 	out->pair_mask        = pair_mask;
 	out->num_active_pairs = (uint8_t)POPCOUNT(pair_mask);
+}
+
+/* Full pairs (both mics of every active pair): Phase 2 is a no-op. */
+static bool pdm_layout_needs_phase2(const struct pdm_channel_layout *layout)
+{
+	return layout->num_channels != (uint8_t)(2U * layout->num_active_pairs);
 }
 
 /**
@@ -405,17 +422,19 @@ static bool pdm_emit_phase2(struct dma_pl330_opcode_buf *ob,
 
 /**
  * @fn		static int pdm_build_mcode(struct pdm_data *pdata,
+ *					   uint8_t *mcode, uint32_t *mcode_len,
  *					   uintptr_t reg_base,
  *					   uint8_t *dst,
  *					   uint32_t n_samples,
  *					   uint8_t periph_id,
  *					   uint8_t dma_channel,
  *					   uint8_t channel_map)
- * @brief	Builds the two-phase PL330 DMA microcode sequence: Phase 1
- *		captures raw channel-pair registers into the destination
- *		buffer, Phase 2 compacts the buffer in place to only the
- *		active channels' samples.
+ * @brief	Builds one PL330 program into the given microcode slot.
+ *		Phase 1 captures raw channel-pair registers. Phase 2 compacts
+ *		the buffer when the channel map uses only one mic of a pair.
  * @param[in]	pdata       : Pointer to the PDM driver data structure.
+ * @param[in]	mcode       : Microcode slot to fill (dma_mcode or dma_mcode_b).
+ * @param[out]	mcode_len   : Bytes written, when non-NULL.
  * @param[in]	reg_base    : MMIO base address of the PDM peripheral.
  * @param[in]	dst         : Pointer to the destination PCM data buffer.
  * @param[in]	n_samples   : Number of sample iterations (bursts) to transfer.
@@ -427,6 +446,7 @@ static bool pdm_emit_phase2(struct dma_pl330_opcode_buf *ob,
  *		buffer overflows.
  */
 static int pdm_build_mcode(struct pdm_data *pdata,
+		uint8_t *mcode, uint32_t *mcode_len,
 		uintptr_t reg_base,
 		uint8_t  *dst,
 		uint32_t  n_samples,
@@ -435,12 +455,13 @@ static int pdm_build_mcode(struct pdm_data *pdata,
 		uint8_t   channel_map)
 {
 	struct dma_pl330_opcode_buf ob = {
-		.buf      = pdata->dma_mcode,
+		.buf      = mcode,
 		.off      = 0,
 		.buf_size = PDM_DMA_MCODE_SIZE,
 	};
 	struct pdm_channel_layout layout;
 
+	ARG_UNUSED(pdata);
 	pdm_classify_channels(channel_map, &layout);
 
 	if (layout.num_active_pairs == 0) {
@@ -457,10 +478,13 @@ static int pdm_build_mcode(struct pdm_data *pdata,
 
 	uint32_t slab_addr = (uint32_t)local_to_global(dst);
 	bool ret = true;
+	bool need_p2 = pdm_layout_needs_phase2(&layout);
 
 	ret &= pdm_emit_phase1(&ob, reg_base, slab_addr, periph_id,
 			       lc1, lc0, &layout);
-	ret &= pdm_emit_phase2(&ob, slab_addr, lc1, lc0, &layout);
+	if (need_p2) {
+		ret &= pdm_emit_phase2(&ob, slab_addr, lc1, lc0, &layout);
+	}
 	ret &= dma_pl330_gen_wmb(&ob);
 	ret &= dma_pl330_gen_send_event(dma_channel, &ob);
 	ret &= dma_pl330_gen_end(&ob);
@@ -470,23 +494,27 @@ static int pdm_build_mcode(struct pdm_data *pdata,
 		return -ENOMEM;
 	}
 
+	if (mcode_len != NULL) {
+		*mcode_len = ob.off;
+	}
 	return 0;
 }
 
 /**
  * @fn		static int pdm_dma_start(const struct device *dev,
- *					   struct pdm_data *pdata,
+ *					   const uint8_t *mcode,
+ *					   uint32_t mcode_len,
  *					   uint8_t dma_channel)
- * @brief	Launches the PL330 DMA channel with the microcode that has
- *		already been built into pdata->dma_mcode.
+ * @brief	Launches the PL330 DMA channel with one prepared microcode slot.
  * @param[in]	dev         : Pointer to the PDM device.
- * @param[in]	pdata       : Pointer to the PDM driver data structure.
+ * @param[in]	mcode       : Prepared program (dma_mcode or dma_mcode_b).
+ * @param[in]	mcode_len   : Length of that program.
  * @param[in]	dma_channel : DMA channel number (decoded) to launch.
  * @return	0 on success, -ENODEV if pl330_dev is not bound, or the
  *		negative errno returned by dma_pl330_start_with_mcode.
  */
 static int pdm_dma_start(const struct device *dev,
-		struct pdm_data *pdata,
+		const uint8_t *mcode, uint32_t mcode_len,
 		uint8_t dma_channel)
 {
 	const struct pdm_config *cfg = DEV_CFG(dev);
@@ -498,8 +526,8 @@ static int pdm_dma_start(const struct device *dev,
 
 	return dma_pl330_start_with_mcode(cfg->pl330_dev,
 			dma_channel,
-			pdata->dma_mcode,
-			PDM_DMA_MCODE_SIZE);
+			mcode,
+			mcode_len ? mcode_len : PDM_DMA_MCODE_SIZE);
 }
 
 /**
@@ -507,9 +535,10 @@ static int pdm_dma_start(const struct device *dev,
  *					     void *user_data,
  *					     uint32_t channel,
  *					     int status)
- * @brief	DMA completion callback for PDM audio capture. Enqueues the
- *		completed PCM buffer, allocates the next buffer from the slab,
- *		rebuilds the DMA microcode, and restarts the DMA transfer.
+ * @brief	DMA completion callback for dual-microcode capture.
+ *		Enqueues the finished buffer, starts the program that was
+ *		already built, then builds the following program into the
+ *		free slot.
  * @param[in]	dma_dev   : Pointer to the DMA controller device.
  * @param[in]	user_data : Pointer to the PDM device passed at DMA config time.
  * @param[in]	channel   : DMA channel number that completed.
@@ -536,6 +565,12 @@ static void pdm_dma_callback(const struct device *dma_dev, void *user_data,
 			k_mem_slab_free(pdata->mem_slab, pdata->data_buffer);
 			pdata->data_buffer = NULL;
 		}
+		for (uint8_t i = 0; i < 2U; i++) {
+			if (pdata->dual_buf[i] != NULL) {
+				k_mem_slab_free(pdata->mem_slab, pdata->dual_buf[i]);
+				pdata->dual_buf[i] = NULL;
+			}
+		}
 		pdata->record_data = 0;
 		return;
 	}
@@ -546,46 +581,74 @@ static void pdm_dma_callback(const struct device *dma_dev, void *user_data,
 	}
 
 	uint32_t n_bursts = pdata->n_samples;
+	const uint8_t done = pdata->dual_active;
+	const uint8_t next = done ^ 1U;
+	uint8_t dma_ch = ALIF_DMA_DECODE_CHANNEL(cfg->dma_channel);
+	int rc;
+	void *finished = pdata->dual_buf[done];
+	uint8_t *next_mcode = (next == 0U) ? pdata->dma_mcode : pdata->dma_mcode_b;
+	uint32_t next_len = (next == 0U) ? pdata->dma_mcode_len : pdata->dma_mcode_b_len;
+	uint8_t *free_mcode = (done == 0U) ? pdata->dma_mcode : pdata->dma_mcode_b;
+	uint32_t *free_len = (done == 0U) ? &pdata->dma_mcode_len : &pdata->dma_mcode_b_len;
 
-	if (pdata->data_buffer) {
+	if (finished != NULL) {
 		struct pdm_block blk = {
-			.buf  = pdata->data_buffer,
+			.buf  = finished,
 			.size = pdata->compacted_block_size,
 		};
-		int q_ret = k_msgq_put(&pdata->buf_queue,
-				       &blk, K_NO_WAIT);
-		if (q_ret != 0) {
-			/* Queue full — free buffer to avoid slab leak */
+
+		if (k_msgq_put(&pdata->buf_queue, &blk, K_NO_WAIT) != 0) {
 			LOG_WRN("PDM: queue full, dropping buffer");
-			k_mem_slab_free(pdata->mem_slab, pdata->data_buffer);
-			pdata->data_buffer = NULL;
+			k_mem_slab_free(pdata->mem_slab, finished);
 		}
+		pdata->dual_buf[done] = NULL;
 	}
 
-	/* allocate next buffer */
-	pdata->data_buffer = get_slab(pdata);
-	if (!pdata->data_buffer) {
+	if (pdata->dual_buf[next] == NULL) {
+		LOG_ERR("PDM dual-mcode: next buffer missing");
 		return;
 	}
 
-	uint8_t dma_ch = ALIF_DMA_DECODE_CHANNEL(cfg->dma_channel);
-	int rc = pdm_build_mcode(pdata, reg_base,
-			pdata->data_buffer, n_bursts,
+	/* Start the program built during the previous block, then rebuild. */
+	rc = pdm_dma_start(dev, next_mcode, next_len, dma_ch);
+	if (rc < 0) {
+		LOG_ERR("PDM mcode start failed in callback: %d", rc);
+		return;
+	}
+	pdata->dual_active = next;
+
+	pdata->dual_buf[done] = get_slab(pdata);
+	if (!pdata->dual_buf[done]) {
+		return;
+	}
+
+	rc = pdm_build_mcode(pdata, free_mcode, free_len, reg_base,
+			pdata->dual_buf[done], n_bursts,
 			cfg->periph_id, dma_ch,
 			pdata->channel_map);
-
-	if (rc == 0) {
-		rc = pdm_dma_start(dev, pdata, dma_ch);
-	}
 	if (rc < 0) {
-		LOG_ERR("PDM mcode build/start failed in callback: %d", rc);
-		k_mem_slab_free(pdata->mem_slab, pdata->data_buffer);
-		pdata->data_buffer = NULL;
-		return;
+		LOG_ERR("PDM mcode build failed in callback: %d", rc);
+		k_mem_slab_free(pdata->mem_slab, pdata->dual_buf[done]);
+		pdata->dual_buf[done] = NULL;
 	}
-
 }
 #endif
+
+/**
+ * Pulse FIFO_CLR with the HWRM-required APB spacing so a later channel
+ * enable starts from an empty FIFO (avoids a startup overflow).
+ */
+static void pdm_fifo_clear(uintptr_t reg_base)
+{
+	uint32_t cfg = sys_read32(reg_base + PDM_CONFIG_REGISTER);
+	uint8_t spacer;
+
+	sys_write32(cfg | PDM_FIFO_CLEAR, reg_base + PDM_CONFIG_REGISTER);
+	for (spacer = 0U; spacer < 4U; spacer++) {
+		(void)sys_read32(reg_base + PDM_FIFO_STATUS_REGISTER);
+	}
+	sys_write32(cfg & ~PDM_FIFO_CLEAR, reg_base + PDM_CONFIG_REGISTER);
+}
 
 /**
  * @fn		int dmic_alif_pdm_configure(const struct device *dev,
@@ -612,12 +675,15 @@ static int dmic_alif_pdm_configure(const struct device *dev, struct dmic_cfg *co
 		pdata->mem_slab = config->streams[0].mem_slab;
 		pdata->block_size = config->streams[0].block_size;
 		pdata->channel_map = config->channel.req_chan_map_lo & 0xFF;
-
-		reg_val |= pdata->channel_map;
-		/* Enable the PDM multiple channels */
-		sys_write32(reg_val, reg_base + PDM_CONFIG_REGISTER);
-
 		pdata->num_channels = config->channel.req_num_chan;
+
+		/*
+		 * Keep CHn_EN clear until TRIGGER_START. Enabling here lets the
+		 * FIFO fill during mode/gain setup and overflows before DMA runs
+		 */
+		reg_val &= ~PDM_CHANNEL_ENABLE;
+		sys_write32(reg_val, reg_base + PDM_CONFIG_REGISTER);
+		pdm_fifo_clear(reg_base);
 
 		LOG_DBG("block size: %d\n", pdata->block_size);
 	}
@@ -863,6 +929,14 @@ static int dmic_alif_pdm_trigger(const struct device *dev, enum dmic_trigger cmd
 			k_mem_slab_free(pdata->mem_slab, pdata->data_buffer);
 			pdata->data_buffer = NULL;
 		}
+#ifdef CONFIG_ALIF_PDM_USE_DMA
+		for (uint8_t i = 0; i < 2U; i++) {
+			if (pdata->dual_buf[i] != NULL) {
+				k_mem_slab_free(pdata->mem_slab, pdata->dual_buf[i]);
+				pdata->dual_buf[i] = NULL;
+			}
+		}
+#endif
 
 		/* Drain queued buffers that the app hasn't read */
 		struct pdm_block blk;
@@ -925,27 +999,72 @@ static int dmic_alif_pdm_trigger(const struct device *dev, enum dmic_trigger cmd
 				return ret;
 			}
 
-			/* build microcode */
+			/* Dual-microcode: build A, start A, prebuild B. */
 			uint8_t dma_ch = ALIF_DMA_DECODE_CHANNEL(cfg->dma_channel);
-			int rc = pdm_build_mcode(pdata, reg_base,
-					pdata->data_buffer, n_bursts,
-					cfg->periph_id, dma_ch,
-					pdata->channel_map);
+			int rc;
+			bool started = false;
 
+			pdata->dual_buf[0] = pdata->data_buffer;
+			pdata->dual_buf[1] = NULL;
+			pdata->data_buffer = NULL;
+			rc = pdm_build_mcode(pdata, pdata->dma_mcode,
+					     &pdata->dma_mcode_len,
+					     reg_base, pdata->dual_buf[0],
+					     n_bursts, cfg->periph_id, dma_ch,
+					     pdata->channel_map);
 			if (rc == 0) {
-				rc = pdm_dma_start(dev, pdata, dma_ch);
+				rc = pdm_dma_start(dev, pdata->dma_mcode,
+						   pdata->dma_mcode_len, dma_ch);
+				if (rc == 0) {
+					started = true;
+				}
+			}
+			if (rc == 0) {
+				pdata->dual_buf[1] = get_slab(pdata);
+				if (pdata->dual_buf[1] == NULL) {
+					rc = -ENOMEM;
+				} else {
+					rc = pdm_build_mcode(pdata,
+						pdata->dma_mcode_b,
+						&pdata->dma_mcode_b_len,
+						reg_base, pdata->dual_buf[1],
+						n_bursts, cfg->periph_id, dma_ch,
+						pdata->channel_map);
+				}
+			}
+			if (rc == 0) {
+				pdata->dual_active = 0U;
+				LOG_INF("PDM dual-microcode DMA");
+			} else {
+				if (started) {
+					dma_stop(cfg->dma_dev, cfg->dma_channel);
+				}
+				if (pdata->dual_buf[0] != NULL) {
+					k_mem_slab_free(pdata->mem_slab, pdata->dual_buf[0]);
+					pdata->dual_buf[0] = NULL;
+				}
+				if (pdata->dual_buf[1] != NULL) {
+					k_mem_slab_free(pdata->mem_slab, pdata->dual_buf[1]);
+					pdata->dual_buf[1] = NULL;
+				}
 			}
 			if (rc < 0) {
 				LOG_ERR("PDM mcode build/start failed: %d", rc);
-				k_mem_slab_free(pdata->mem_slab, pdata->data_buffer);
-				pdata->data_buffer = NULL;
 				pdata->record_data = 0;
 				return rc == -ENOMEM ? -ENOBUFS : rc;
 			}
 
-			/* enable PDM channels AFTER DMA is ready */
+			/*
+			 * DMA is waiting on the peripheral. Clear any stale FIFO
+			 * / sticky error, then enable channels so the first DRQ
+			 * is serviced with an empty FIFO.
+			 */
+			pdm_fifo_clear(reg_base);
+			(void)sys_read32(reg_base + PDM_ERROR_IRQ);
+			(void)sys_read32(reg_base + PDM_WARN_IRQ);
+
 			reg_val = sys_read32(reg_base + PDM_CONFIG_REGISTER);
-			reg_val |= pdata->channel_map;
+			reg_val = (reg_val & ~PDM_CHANNEL_ENABLE) | pdata->channel_map;
 			sys_write32(reg_val, reg_base + PDM_CONFIG_REGISTER);
 
 			enable_interrupt(dev);
@@ -958,8 +1077,12 @@ static int dmic_alif_pdm_trigger(const struct device *dev, enum dmic_trigger cmd
 			pdata->data_buffer = NULL;
 			pdata->bytes_got   = 0;
 
+			pdm_fifo_clear(reg_base);
+			(void)sys_read32(reg_base + PDM_ERROR_IRQ);
+			(void)sys_read32(reg_base + PDM_WARN_IRQ);
+
 			reg_val = sys_read32(reg_base + PDM_CONFIG_REGISTER);
-			reg_val |= pdata->channel_map;
+			reg_val = (reg_val & ~PDM_CHANNEL_ENABLE) | pdata->channel_map;
 			sys_write32(reg_val, reg_base + PDM_CONFIG_REGISTER);
 
 			enable_interrupt(dev);
@@ -1138,6 +1261,11 @@ static void alif_pdm_warning_isr(const struct device *dev)
 
 	if (!cfg->has_audio_det_intr) {
 		pdm_audio_det_handler(dev);
+	}
+
+	if (cfg->dma_enabled) {
+		/* DMA owns the FIFO; do not CPU-drain it here. */
+		return;
 	}
 
 	for (i = 0; i < num_items; i++) {
@@ -1371,7 +1499,14 @@ static int pdm_suspend(const struct device *dev)
 	disable_interrupt(dev);
 	#ifdef CONFIG_ALIF_PDM_USE_DMA
 		if (cfg->dma_enabled) {
+			/* dma_stop already DMAKILLs and waits for Stopped */
 			dma_stop(cfg->dma_dev, cfg->dma_channel);
+			for (uint8_t i = 0; i < 2U; i++) {
+				if (pdata->dual_buf[i] != NULL) {
+					k_mem_slab_free(pdata->mem_slab, pdata->dual_buf[i]);
+					pdata->dual_buf[i] = NULL;
+				}
+			}
 		}
 	#endif
 	/* Disable PDM clock from clock manager */
@@ -1490,7 +1625,7 @@ static int pdm_pm_action(const struct device *dev, enum pm_device_action action)
 #define PDM_INIT(n)                                                                                \
 	PINCTRL_DT_INST_DEFINE(n);                                                                 \
 	static void pdm_irq_config_##n(void);                                                      \
-	static struct pdm_data dmic_alif_pdm_data = {                                              \
+	static struct pdm_data dmic_alif_pdm_data_##n = {                                          \
 		.bypass_iir_filter = DT_INST_PROP(n, bypass_iir_filter),                           \
 	};                                                                                         \
 	static const struct pdm_config dmic_alif_pdm_cfg_##n = {                                   \
@@ -1541,7 +1676,7 @@ static int pdm_pm_action(const struct device *dev, enum pm_device_action action)
 			    irq_enable(DT_INST_IRQ_BY_NAME(n, audio_det_intr, irq));))             \
 	}                                                                                          \
 	PM_DEVICE_DT_INST_DEFINE(n, pdm_pm_action);                                                \
-	DEVICE_DT_INST_DEFINE(n, pdm_initialize, PM_DEVICE_DT_INST_GET(n), &dmic_alif_pdm_data,    \
+	DEVICE_DT_INST_DEFINE(n, pdm_initialize, PM_DEVICE_DT_INST_GET(n), &dmic_alif_pdm_data_##n,\
 			      &dmic_alif_pdm_cfg_##n, POST_KERNEL,                                 \
 			      CONFIG_AUDIO_DMIC_INIT_PRIORITY, &dmic_alif_pdm_api);
 
