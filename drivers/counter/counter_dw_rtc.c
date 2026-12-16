@@ -126,6 +126,13 @@ static int counter_dw_cancel_alarm(const struct device *dev, uint8_t chan_id)
 		write_ccr(data->ccr_cache, config->base_address);
 	}
 
+	/* A pending match from the old alarm can otherwise disable a newly
+	 * armed compare when the stale ISR runs. RTC0 has a dedicated IRQ.
+	 */
+	(void)clear_interrupts(config->base_address);
+	if (dev == DEVICE_DT_GET(DT_NODELABEL(rtc0))) {
+		NVIC_ClearPendingIRQ(DT_IRQN(DT_NODELABEL(rtc0)));
+	}
 	data->alarm_cb = NULL;
 	data->user_data = NULL;
 
