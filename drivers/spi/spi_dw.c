@@ -49,7 +49,13 @@ LOG_MODULE_REGISTER(spi_dw);
 #ifdef CONFIG_SPI_DW_USE_DMA
 #include <zephyr/drivers/dma.h>
 #define SPI_DW_DMA_FULL_DUPLEX 2
+#include <zephyr/sys/reboot.h>
 #define SPI_DW_DMA_SEMAPHORE_COUNT SPI_DW_DMA_FULL_DUPLEX
+/* DMA only for transfers of at least this many bytes. A DMA setup costs more
+ * than the interrupt path for short transfers such as 1..5-byte flash
+ * commands and status polls, while long transfers gain from DMA.
+ */
+#define SPI_DW_DMA_MIN_BYTES 64U
 #endif
 
 static inline bool spi_dw_is_slave(struct spi_dw_data *spi)
@@ -58,26 +64,21 @@ static inline bool spi_dw_is_slave(struct spi_dw_data *spi)
 		spi_context_is_slave(&spi->ctx));
 }
 
-static void completed(const struct device *dev, int error)
+static int finish_transfer(const struct device *dev, int error)
 {
 	struct spi_dw_data *spi = dev->data;
 	struct spi_context *ctx = &spi->ctx;
 #ifdef CONFIG_SPI_DW_USE_DMA
 	const struct spi_dw_config *info = dev->config;
 #endif
+	/* The synchronous owner drains the final frame with interrupts enabled. */
+	uint32_t drain_start = k_cycle_get_32();
 
-	if (error) {
-		goto out;
-	}
-
-	if (spi_context_tx_on(&spi->ctx) ||
-	    spi_context_rx_on(&spi->ctx)) {
-		return;
-	}
-
-out:
-	/* need to give time for FIFOs to drain before issuing more commands */
-	while (test_bit_sr_busy(dev)) {
+	while (!error && test_bit_sr_busy(dev)) {
+		if (k_cyc_to_us_floor32(k_cycle_get_32() - drain_start) >= 10000U) {
+			error = -ETIMEDOUT;
+			break; /* continue through controller/CS/context cleanup */
+		}
 	}
 
 	/* Disabling interrupts */
@@ -107,7 +108,29 @@ out:
 	LOG_DBG("SPI transaction completed %s error",
 		    error ? "with" : "without");
 
-	spi_context_complete(&spi->ctx, dev, error);
+	return error;
+}
+
+static void completed(const struct device *dev, int error)
+{
+	struct spi_dw_data *spi = dev->data;
+	struct spi_context *ctx = &spi->ctx;
+
+	if (!error && (spi_context_tx_on(ctx) || spi_context_rx_on(ctx))) {
+		return;
+	}
+
+	/* Stop FIFO interrupts before signaling. For synchronous transfers
+	 * the owning thread waits for the wire to drain with IRQs enabled.
+	 */
+	write_imr(dev, DW_SPI_IMR_MASK);
+#ifdef CONFIG_SPI_ASYNC
+	if (ctx->asynchronous) {
+		error = finish_transfer(dev, error);
+		pm_device_busy_clear(dev);
+	}
+#endif
+	spi_context_complete(ctx, dev, error);
 }
 
 static void push_data(const struct device *dev)
@@ -281,13 +304,15 @@ static bool spi_dw_dma_has_more_data(const struct spi_dw_dma_state *state)
 /**
  * Setup RX DMA channel for current chunk
  */
+/* Shared dummy words: helpers and the transfer loop must compare the same addresses. */
+static uint32_t dummy_tx = 0xFF, dummy_rx;
+
 static int spi_dw_dma_setup_rx_channel(const struct device *dev,
 				       struct dma_config *dma_cfg,
 				       struct dma_block_config *dma_block_cfg,
 				       void *rx_ptr, size_t chunk)
 {
 	const struct spi_dw_config *info = dev->config;
-	static uint32_t dummy_rx;
 	uint32_t burstlen;
 	int ret;
 
@@ -334,7 +359,6 @@ static int spi_dw_dma_setup_tx_channel(const struct device *dev,
 				       const void *tx_ptr, size_t chunk)
 {
 	const struct spi_dw_config *info = dev->config;
-	static uint32_t dummy_tx = 0xFF;
 	uint32_t dw_spi_txftlr_dflt = (info->fifo_depth * 1) / 2;
 	uint32_t burst_length;
 	int ret;
@@ -378,14 +402,17 @@ static int spi_dw_dma_setup_tx_channel(const struct device *dev,
  * Wait for DMA completion and check for errors
  */
 static int spi_dw_dma_wait_completion(const struct device *dev,
-				      const struct spi_dw_dma_state *state)
+				      const struct spi_dw_dma_state *state, k_timepoint_t deadline)
 {
 	struct spi_dw_data *spi = dev->data;
 	uint8_t expected_completions = (state->is_tx_req && state->is_rx_req) ?
 		SPI_DW_DMA_FULL_DUPLEX : 1;
 
 	for (uint8_t i = 0; i < expected_completions; i++) {
-		k_sem_take(&spi->dma_sem, K_FOREVER);
+		if (k_sem_take(&spi->dma_sem, sys_timepoint_timeout(deadline))) {
+			/* Caller stops DMA channels and releases SPI ownership */
+			return -ETIMEDOUT;
+		}
 
 		/* Check for IRQ error first, then DMA error */
 		if (spi->ctx.sync_status < 0) {
@@ -407,11 +434,16 @@ static void spi_dw_dma_cleanup(const struct device *dev, int error)
 	struct spi_dw_data *spi = dev->data;
 
 	if (error < 0) {
-		if (info->dma_rx.enabled) {
-			dma_stop(info->dma_dev, info->dma_rx.ch);
-		}
-		if (info->dma_tx.enabled) {
-			dma_stop(info->dma_dev, info->dma_tx.ch);
+		/* Quiesce the peripheral request source before stopping either channel. */
+		write_dmacr(dev, 0);
+		int rx = info->dma_rx.enabled ? dma_stop(info->dma_dev, info->dma_rx.ch) : 0;
+		int tx = info->dma_tx.enabled ? dma_stop(info->dma_dev, info->dma_tx.ch) : 0;
+
+		if (rx < 0 || tx < 0) {
+			/* A live DMA engine can still access the caller's buffers.
+			 * An ordinary error return would hand those buffers back.
+			 */
+			sys_reboot(SYS_REBOOT_COLD);
 		}
 	}
 
@@ -427,7 +459,7 @@ static int spi_dw_dma_transceive(const struct device *dev,
 	struct spi_dw_data *spi = dev->data;
 	struct spi_dw_dma_state *state = &spi->dma_state;
 	int ret = 0;
-	static uint32_t dummy_tx = 0xFF, dummy_rx;
+	/* Dummy DMA addresses are shared with the channel setup helpers. */
 
 	/* Initialize transfer state in device data */
 	state->tx_idx = 0;
@@ -440,6 +472,13 @@ static int spi_dw_dma_transceive(const struct device *dev,
 	state->is_fullduplex = state->tx_count && state->rx_count;
 	state->is_tx_req = state->is_fullduplex || state->tx_count;
 	state->is_rx_req = state->is_fullduplex || state->rx_count;
+
+	/* Share one deadline across all chunks and both channel callbacks. */
+	uint64_t bytes = MAX(spi_context_total_tx_len(&spi->ctx),
+			     spi_context_total_rx_len(&spi->ctx));
+	uint32_t rate = spi->ctx.config->frequency;
+	uint64_t wire_ms = rate ? DIV_ROUND_UP(bytes * 8000U, rate) : 0;
+	k_timepoint_t deadline = sys_timepoint_calc(K_MSEC(1000 + 2 * wire_ms));
 
 	/* Enable DMA channels */
 	spi_dw_dma_enable_channels(dev, tx_bufs, rx_bufs);
@@ -459,6 +498,14 @@ static int spi_dw_dma_transceive(const struct device *dev,
 						&rx_bufs->buffers[state->rx_idx] : NULL;
 		size_t tx_len = txb ? txb->len - state->tx_off : 0;
 		size_t rx_len = rxb ? rxb->len - state->rx_off : 0;
+		if (sys_timepoint_expired(deadline)) {
+			ret = -ETIMEDOUT;
+			goto dma_out;
+		}
+		if (tx_len % spi->dfs || rx_len % spi->dfs) {
+			ret = -EINVAL; /* a partial frame cannot advance the chunk loop */
+			goto dma_out;
+		}
 		size_t tx_words = tx_len / spi->dfs;
 		size_t rx_words = rx_len / spi->dfs;
 		size_t chunk = (tx_words && rx_words) ?
@@ -510,7 +557,7 @@ static int spi_dw_dma_transceive(const struct device *dev,
 		}
 
 		/* Wait for DMA completion and check for errors */
-		ret = spi_dw_dma_wait_completion(dev, state);
+		ret = spi_dw_dma_wait_completion(dev, state, deadline);
 		if (ret < 0) {
 			goto dma_out;
 		}
@@ -655,6 +702,21 @@ static int spi_dw_configure(const struct device *dev,
 		ctrlr0 |= (spi->dwc_ssi) ? DWC_SSI_SPI_CTRLR0_SRL : DW_SPI_CTRLR0_SRL;
 	}
 
+	/* BAUDR accepts even divisors from 2 to 65534. Rounding down
+	 * overspeeds the part, and a truncated zero suppresses SCLK.
+	 */
+	uint32_t divider = 0;
+
+	if (!(config->operation & SPI_OP_MODE_SLAVE)) {
+		uint32_t minimum = clk_freq / config->frequency +
+				   (clk_freq % config->frequency != 0);
+
+		if (!clk_freq || minimum > 65534U) {
+			return -EINVAL;
+		}
+		divider = MAX(2U, (minimum + 1U) & ~1U);
+	}
+
 	/* Installing the configuration */
 	write_ctrlr0(dev, ctrlr0);
 
@@ -665,8 +727,7 @@ static int spi_dw_configure(const struct device *dev,
 
 	if (!spi_dw_is_slave(spi)) {
 		/* Baud rate and Slave select, for master only */
-		write_baudr(dev, SPI_DW_CLK_DIVIDER(clk_freq,
-						    config->frequency));
+		write_baudr(dev, divider);
 		write_ser(dev, 1 << config->slave);
 	}
 
@@ -740,6 +801,39 @@ static void spi_dw_update_txftlr(const struct device *dev,
 	write_txftlr(dev, reg_data);
 }
 
+#ifdef CONFIG_PM_DEVICE
+static int spi_dw_resume(const struct device *dev);
+
+static bool *spi_restore_pending(const struct device *dev)
+{
+#define RESTORE_SLOT(inst)                                                     \
+	if (dev == DEVICE_DT_INST_GET(inst)) {                                 \
+		static bool pending;                                           \
+		return &pending;                                               \
+	}
+	DT_INST_FOREACH_STATUS_OKAY(RESTORE_SLOT)
+#undef RESTORE_SLOT
+	CODE_UNREACHABLE;
+}
+
+static int spi_ensure_active(const struct device *dev)
+{
+	enum pm_device_state state;
+	int err = pm_device_state_get(dev, &state);
+
+	if (err) {
+		return err;
+	}
+	if (state == PM_DEVICE_STATE_SUSPENDED) {
+		return pm_device_action_run(dev, PM_DEVICE_ACTION_RESUME);
+	}
+	if (state != PM_DEVICE_STATE_ACTIVE) {
+		return -EIO;
+	}
+	return *spi_restore_pending(dev) ? spi_dw_resume(dev) : 0;
+}
+#endif
+
 static int transceive(const struct device *dev,
 		      const struct spi_config *config,
 		      const struct spi_buf_set *tx_bufs,
@@ -755,16 +849,23 @@ static int transceive(const struct device *dev,
 	uint32_t reg_data;
 	int ret;
 
-	/* Disabling the controller */
-	clear_bit_ssienr(dev);
-
 	spi_context_lock(&spi->ctx, asynchronous, cb, userdata, config);
-
+	pm_device_busy_set(dev);
 #ifdef CONFIG_PM_DEVICE
-	if (!pm_device_is_busy(dev)) {
-		pm_device_busy_set(dev);
+	ret = spi_ensure_active(dev);
+	if (ret) {
+		/* Pins or clocks may still be unavailable. Drop ownership
+		 * without attempting another GPIO or register access.
+		 */
+		pm_device_busy_clear(dev);
+		spi->ctx.owner = NULL;
+		k_sem_give(&spi->ctx.lock);
+		return ret;
 	}
-#endif /* CONFIG_PM_DEVICE */
+#endif
+	clear_bit_ssienr(dev);
+	k_sem_reset(&spi->ctx.sync);
+	spi->ctx.sync_status = 0;
 
 	/* Configure */
 	ret = spi_dw_configure(dev, spi, config);
@@ -828,6 +929,12 @@ static int transceive(const struct device *dev,
 
 	/* Set buffers info */
 	spi_context_buffers_setup(&spi->ctx, tx_bufs, rx_bufs, spi->dfs);
+#ifdef CONFIG_SPI_DW_USE_DMA
+	bool use_dma = !asynchronous && (!tx_bufs || !tx_bufs->count || info->dma_tx.enabled) &&
+		       (!rx_bufs || !rx_bufs->count || info->dma_rx.enabled) &&
+		       MAX(spi_context_total_tx_len(&spi->ctx),
+			   spi_context_total_rx_len(&spi->ctx)) >= SPI_DW_DMA_MIN_BYTES; /* bytes */
+#endif
 
 	spi->fifo_diff = 0U;
 
@@ -861,10 +968,10 @@ static int transceive(const struct device *dev,
 	}
 
 #ifdef CONFIG_SPI_DW_USE_DMA
-	if (info->dma_tx.enabled && tx_bufs && tx_bufs->buffers) {
+	if (use_dma && info->dma_tx.enabled && tx_bufs && tx_bufs->buffers) {
 		reg_data &= ~(DW_SPI_IMR_TXEIM);
 	}
-	if (info->dma_rx.enabled && rx_bufs && rx_bufs->buffers) {
+	if (use_dma && info->dma_rx.enabled && rx_bufs && rx_bufs->buffers) {
 		reg_data &= ~(DW_SPI_IMR_RXFIM);
 	}
 #endif
@@ -894,7 +1001,7 @@ static int transceive(const struct device *dev,
 	if (spi_dw_is_slave(spi)) {
 		if (spi_context_tx_on(&spi->ctx)
 #ifdef CONFIG_SPI_DW_USE_DMA
-		    && (!info->dma_tx.enabled && !info->dma_rx.enabled)
+		    && !use_dma
 #endif
 		    ) {
 			push_data(dev);
@@ -909,7 +1016,7 @@ static int transceive(const struct device *dev,
 	}
 
 #ifdef CONFIG_SPI_DW_USE_DMA
-	if (info->dma_tx.enabled || info->dma_rx.enabled) {
+	if (use_dma) {
 		ret = spi_dw_dma_transceive(dev, tx_bufs, rx_bufs);
 	}
 #endif
@@ -917,11 +1024,32 @@ static int transceive(const struct device *dev,
 	if (!ret) {
 		ret = spi_context_wait_for_completion(&spi->ctx);
 	}
+	if (!asynchronous) {
+		if (ret == -ETIMEDOUT) {
+			unsigned int key = irq_lock();
+
+			write_imr(dev, DW_SPI_IMR_MASK);
+			clear_bit_ssienr(dev);
+			clear_interrupts(dev);
+			k_sem_reset(&spi->ctx.sync);
+			irq_unlock(key);
+		}
+		ret = finish_transfer(dev, ret);
+	}
 
 out:
-	spi_context_release(&spi->ctx, ret);
-
+	/* Sync caller owns the bus through cleanup. An async transfer
+	 * clears its busy flag in completed(), before invoking its callback.
+	 */
+	if (asynchronous && ret == 0) {
+		return 0;
+	}
 	pm_device_busy_clear(dev);
+	if (ret < 0) {
+		spi_context_unlock_unconditionally(&spi->ctx);
+	} else {
+		spi_context_release(&spi->ctx, ret);
+	}
 
 	return ret;
 }
@@ -970,6 +1098,10 @@ void spi_dw_isr(const struct device *dev)
 	int error = 0;
 
 	int_status = read_isr(dev);
+	if (!int_status) {
+		/* Stale NVIC pending after abort */
+		return;
+	}
 
 	LOG_DBG("SPI %p int_status 0x%x - (tx: %d, rx: %d)", dev, int_status,
 		read_txflr(dev), read_rxflr(dev));
@@ -980,7 +1112,7 @@ void spi_dw_isr(const struct device *dev)
 		const struct spi_dw_config *info = dev->config;
 		struct spi_dw_data *spi = dev->data;
 
-		if (info->dma_rx.enabled || info->dma_tx.enabled) {
+		if ((info->dma_rx.enabled || info->dma_tx.enabled) && read_dmacr(dev) != 0U) {
 			/* Only set sync_status and signal thread context,
 			 * do not call dma_stop here
 			 */
@@ -1074,6 +1206,17 @@ static int spi_dw_suspend(const struct device *dev)
 	const struct spi_dw_config *info = dev->config;
 	struct spi_dw_data *spi = dev->data;
 
+	/* The system PM rollback list excludes the device whose suspend
+	 * failed. Keep a restore obligation even after a partial suspend.
+	 */
+	if (*spi_restore_pending(dev)) {
+		ret = spi_dw_resume(dev);
+		if (ret) {
+			return ret;
+		}
+	}
+	*spi_restore_pending(dev) = true;
+	spi->ctx.config = NULL;
 	/* Masking interrupt */
 	write_imr(dev, DW_SPI_IMR_MASK);
 
@@ -1145,6 +1288,7 @@ static int spi_dw_resume(const struct device *dev)
 	}
 
 	spi_context_cs_control(&spi->ctx, false);
+	*spi_restore_pending(dev) = false;
 
 	LOG_DBG("PM: Resumed %s", dev->name);
 
