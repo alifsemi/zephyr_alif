@@ -307,6 +307,10 @@ static int do_device_init(const struct init_entry *entry)
 	const struct device *dev = entry->dev;
 	int rc = 0;
 
+	/* An explicit deferred-init retry must not retain a previous failure. */
+	dev->state->initialized = false;
+	dev->state->init_res = 0;
+
 	if (entry->init_fn.dev != NULL) {
 		rc = entry->init_fn.dev(dev);
 		/* Mark device initialized. If initialization
