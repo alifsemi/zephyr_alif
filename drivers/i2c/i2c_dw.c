@@ -20,6 +20,8 @@
 
 #if defined(CONFIG_PINCTRL)
 #include <zephyr/drivers/pinctrl.h>
+/* Pinctrl state for GPIO mux during boot-time bus recovery. */
+#define PINCTRL_STATE_RECOVERY PINCTRL_STATE_PRIV_START
 #endif
 #if defined(CONFIG_RESET)
 #include <zephyr/drivers/reset.h>
@@ -1143,6 +1145,71 @@ static void i2c_dw_slave_read_clear_intr_bits(const struct device *dev)
 }
 #endif /* CONFIG_I2C_TARGET */
 
+#if defined(CONFIG_PINCTRL)
+/* Clock SCL via GPIO until a stuck target releases SDA. Runs once at boot. */
+static int i2c_dw_gpio_bus_recovery(const struct device *dev)
+{
+	const struct i2c_dw_rom_config *rom = dev->config;
+	int ret = 0;
+	int pulses;
+
+	if (rom->scl_gpio.port == NULL || rom->sda_gpio.port == NULL) {
+		return -ENOSYS;
+	}
+
+	if (!gpio_is_ready_dt(&rom->scl_gpio) || !gpio_is_ready_dt(&rom->sda_gpio)) {
+		LOG_ERR("%s: recovery GPIOs not ready", dev->name);
+		return -ENODEV;
+	}
+
+	ret = pinctrl_apply_state(rom->pcfg, PINCTRL_STATE_RECOVERY);
+	if (ret != 0) {
+		LOG_ERR("%s: recovery pinctrl failed (%d)", dev->name, ret);
+		return ret;
+	}
+
+	/* Idle bus has SDA high. Recover only when a target is holding it low. */
+	gpio_pin_configure_dt(&rom->scl_gpio, GPIO_OUTPUT_HIGH);
+	gpio_pin_configure_dt(&rom->sda_gpio, GPIO_INPUT);
+	k_busy_wait(5);
+
+	if (gpio_pin_get_dt(&rom->sda_gpio) == 0) {
+		LOG_WRN("%s: SDA stuck low, clocking SCL to recover", dev->name);
+
+		for (pulses = 0;
+		     pulses < 9 && gpio_pin_get_dt(&rom->sda_gpio) == 0;
+		     pulses++) {
+			gpio_pin_set_dt(&rom->scl_gpio, 0);
+			k_busy_wait(5);
+			gpio_pin_set_dt(&rom->scl_gpio, 1);
+			k_busy_wait(5);
+		}
+
+		/* STOP: SCL low, SDA low, SCL high, then SDA rises. */
+		gpio_pin_set_dt(&rom->scl_gpio, 0);
+		k_busy_wait(5);
+		gpio_pin_configure_dt(&rom->sda_gpio, GPIO_OUTPUT_LOW);
+		k_busy_wait(5);
+		gpio_pin_set_dt(&rom->scl_gpio, 1);
+		k_busy_wait(5);
+		gpio_pin_set_dt(&rom->sda_gpio, 1);
+		k_busy_wait(5);
+		gpio_pin_configure_dt(&rom->sda_gpio, GPIO_INPUT);
+
+		if (gpio_pin_get_dt(&rom->sda_gpio) != 1) {
+			LOG_ERR("%s: bus still stuck after %d SCL pulses", dev->name, pulses);
+			ret = -EBUSY;
+		} else {
+			LOG_INF("%s: bus recovered after %d SCL pulse(s)", dev->name, pulses);
+		}
+	}
+
+	pinctrl_apply_state(rom->pcfg, PINCTRL_STATE_DEFAULT);
+
+	return ret;
+}
+#endif
+
 /* Implements the hardware SDA stuck-at-low recovery flow. Self-contained: does
  * not assume a prior transfer already enabled BUS_CLEAR_FEATURE_CTRL or left
  * a usable abort cause behind, since recover_bus() is a public API that can
@@ -1250,6 +1317,10 @@ static int i2c_dw_initialize(const struct device *dev)
 #endif
 
 #if defined(CONFIG_PINCTRL)
+	ret = i2c_dw_gpio_bus_recovery(dev);
+	if (ret != 0 && ret != -ENOSYS) {
+		LOG_ERR("%s: boot-time bus recovery failed (%d)", dev->name, ret);
+	}
 	ret = pinctrl_apply_state(rom->pcfg, PINCTRL_STATE_DEFAULT);
 	if (ret) {
 		return ret;
@@ -1517,7 +1588,10 @@ static int i2c_dw_pm_action(const struct device *dev, enum pm_device_action acti
 
 #if defined(CONFIG_PINCTRL)
 #define PINCTRL_DW_DEFINE(n) PINCTRL_DT_INST_DEFINE(n)
-#define PINCTRL_DW_CONFIG(n) .pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(n),
+#define PINCTRL_DW_CONFIG(n) \
+	.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(n), \
+	.scl_gpio = GPIO_DT_SPEC_INST_GET_OR(n, scl_gpios, {0}), \
+	.sda_gpio = GPIO_DT_SPEC_INST_GET_OR(n, sda_gpios, {0}),
 #else
 #define PINCTRL_DW_DEFINE(n)
 #define PINCTRL_DW_CONFIG(n)

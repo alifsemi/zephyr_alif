@@ -58,3 +58,20 @@ properties:
       DesignWare I2C instances implement this optional feature; when unset,
       the driver leaves the feature disabled and recover_bus() returns
       -ENOSYS instead of reporting a recovery that never happened.
+
+  scl-gpios:
+    type: phandle-array
+    description: |
+      GPIO pin connected to the SCL line. At boot the driver uses this pin
+      to send clock pulses when a target is still holding SDA low. sda-gpios
+      must be set as well, and the node must have a "recovery" pinctrl state
+      that selects GPIO mode on the SCL and SDA pads. If this property is
+      absent, boot-time recovery is not used on that controller.
+
+  sda-gpios:
+    type: phandle-array
+    description: |
+      GPIO pin connected to the SDA line. During boot-time recovery the
+      driver reads this pin after each SCL pulse. Clocking stops when the
+      target lets SDA go high. If scl-gpios is omitted, omit this property
+      too.

@@ -285,6 +285,15 @@
 		};
 	};
 
+	pinctrl_i2c0_recovery: pinctrl_i2c0_recovery {
+		group0 {
+			pinmux = <PIN_P3_5__GPIO>,
+				 <PIN_P3_4__GPIO>;
+
+			read-enable = <0x1>;
+		};
+	};
+
 	pinctrl_i2c0_sleep: pinctrl_i2c0_sleep {
 		group0 {
 			pinmux = <PIN_P3_5__GPIO>,
@@ -302,6 +311,15 @@
 
 			read-enable = <0x1>;
 			driver-state-control = <0x2>;
+		};
+	};
+
+	pinctrl_i2c1_recovery: pinctrl_i2c1_recovery {
+		group0 {
+			pinmux = <PIN_P7_2__GPIO>,
+				 <PIN_P7_3__GPIO>;
+
+			read-enable = <0x1>;
 		};
 	};
 
@@ -325,6 +343,15 @@
 		};
 	};
 
+	pinctrl_i2c2_recovery: pinctrl_i2c2_recovery {
+		group0 {
+			pinmux = <PIN_P0_7__GPIO>,
+				 <PIN_P0_6__GPIO>;
+
+			read-enable = <0x1>;
+		};
+	};
+
 	pinctrl_i2c2_sleep: pinctrl_i2c2_sleep {
 		group0 {
 			pinmux = <PIN_P0_7__GPIO>,
@@ -342,6 +369,15 @@
 
 			read-enable = <0x1>;
 			driver-state-control = <0x2>;
+		};
+	};
+
+	pinctrl_i2c3_recovery: pinctrl_i2c3_recovery {
+		group0 {
+			pinmux = <PIN_P1_0__GPIO>,
+				 <PIN_P1_1__GPIO>;
+
+			read-enable = <0x1>;
 		};
 	};
 
@@ -372,6 +408,15 @@
 
 			read-enable = < 0x1 >;
 			driver-state-control = < 0x1 >;
+		};
+	};
+
+	pinctrl_lpi2c1_recovery: pinctrl_lpi2c1_recovery {
+		group0 {
+			pinmux = <PIN_P7_6__GPIO>,
+				 <PIN_P7_7__GPIO>;
+
+			read-enable = <0x1>;
 		};
 	};
 
@@ -1532,6 +1577,31 @@
 			read-enable = <0x0>;
 		};
 	};
+};
+
+&i2c0 {
+	scl-gpios = <&gpio3 4 GPIO_ACTIVE_HIGH>;
+	sda-gpios = <&gpio3 5 GPIO_ACTIVE_HIGH>;
+};
+
+&i2c1 {
+	scl-gpios = <&gpio7 3 GPIO_ACTIVE_HIGH>;
+	sda-gpios = <&gpio7 2 GPIO_ACTIVE_HIGH>;
+};
+
+&i2c2 {
+	scl-gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
+	sda-gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
+};
+
+&i2c3 {
+	scl-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;
+	sda-gpios = <&gpio1 0 GPIO_ACTIVE_HIGH>;
+};
+
+&lpi2c1 {
+	scl-gpios = <&gpio7 7 GPIO_ACTIVE_HIGH>;
+	sda-gpios = <&gpio7 6 GPIO_ACTIVE_HIGH>;
 };
 
 &lpi3c0 {
