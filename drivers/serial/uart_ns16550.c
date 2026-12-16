@@ -2085,10 +2085,19 @@ static int uart_ns16550_suspend(const struct device *dev)
 	data->mdc_cache = ns16550_inbyte(dev_cfg, MDC(dev));
 #endif
 
-	/* Wait for transmit FIFO to be empty */
-	while ((ns16550_inbyte(dev_cfg, LSR(dev)) & LSR_TEMT) == 0) {
-		/* Wait for the UART to be idle */
-		arch_nop();
+	/* Flow control can stall the transmitter indefinitely, so the wait is
+	 * bounded: one full FIFO plus the shift register (about 2.9 ms for 32
+	 * bytes at 115200), then leave the UART active and let the PM core retry.
+	 * Failing at once let a console line that was still draining block STOP:
+	 * at 76.8 MHz the core reaches STOP before the last bytes leave, the
+	 * -EBUSY warning queues the next line, and the loop repeats every log
+	 * thread period.
+	 */
+	for (uint32_t frames = 0U; !(ns16550_inbyte(dev_cfg, LSR(dev)) & LSR_TEMT); frames++) {
+		if (frames > data->fifo_size) {
+			return -EBUSY;
+		}
+		k_busy_wait(DIV_ROUND_UP(10U * 1000000U, data->uart_config.baudrate));
 	}
 
 #if defined(CONFIG_UART_NS16550_LINE_CTRL)
@@ -2099,17 +2108,13 @@ static int uart_ns16550_suspend(const struct device *dev)
 	}
 #endif
 
-	/* Wait for one byte time to ensure any ongoing transfer completes
-	 * Calculation: (bits_per_frame * 1000000) / baudrate microseconds
-	 * bits_per_frame = 1 start + data_bits + parity + stop_bits
+	/* Count half bits so the in-flight character is complete even with
+	 * fractional stop bits. Zephyr encodes the data width starting at five.
 	 */
-	bits_per_frame = 1 + data->uart_config.data_bits;
-	if (data->uart_config.parity != UART_CFG_PARITY_NONE) {
-		bits_per_frame++;
-	}
-	bits_per_frame += (data->uart_config.stop_bits == UART_CFG_STOP_BITS_1) ? 1 : 2;
-
-	byte_time_us = (bits_per_frame * 1000000) / data->uart_config.baudrate;
+	bits_per_frame = 2U * (1U + 5U + data->uart_config.data_bits +
+			      (data->uart_config.parity != UART_CFG_PARITY_NONE));
+	bits_per_frame += 1U + data->uart_config.stop_bits;
+	byte_time_us = DIV_ROUND_UP(bits_per_frame * 500000U, data->uart_config.baudrate);
 	k_busy_wait(byte_time_us);
 
 	/* Check RX FIFO status - abort suspend if data is present */
