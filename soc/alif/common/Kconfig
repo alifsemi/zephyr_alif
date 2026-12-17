@@ -5,6 +5,7 @@
 config ALIF_CPU_FREQ_PSTATE
 	bool "RTSS cpu_freq_pstate_set hook"
 	depends on RTSS_HE || RTSS_HP
+	depends on HAS_ALIF_SE_SERVICES
 	select HAS_CPU_FREQ
 	select SYSTEM_CLOCK_HW_CYCLES_PER_SEC_RUNTIME_UPDATE
 	select PM_DEVICE
