@@ -537,7 +537,7 @@ void adc_analog_config(const struct device *dev)
  * Get the sign-bit position of a differential sample.
  *
  * ADC12 starts at bit 11 and grows with averaging (max bit 19).
- * ADC24 uses bit 23. Shift left/right then moves this bit.
+ * ADC24 starts at bit 23 and grows with averaging. Shift left/right then moves this bit.
  */
 static inline uint8_t adc_result_sign_bit(const struct adc_config *config)
 {
@@ -550,7 +550,7 @@ static inline uint8_t adc_result_sign_bit(const struct adc_config *config)
 	}
 
 	if (config->drv_inst == ADC_INSTANCE_ADC24_0) {
-		sign_bit = 23U;
+		sign_bit = 23U + avg_bits;
 	} else {
 		sign_bit = 11U + avg_bits;
 	}
