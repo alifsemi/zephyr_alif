@@ -24,7 +24,8 @@ config RTSS_HE
 	select BUILTIN_STACK_GUARD
 	select PINCTRL
 	select CLOCK_CONTROL
-	select HAS_ALIF_SE_SERVICES
+	# TODO: SE services are not supported in non-secure builds yet
+	select HAS_ALIF_SE_SERVICES if !TRUSTED_EXECUTION_NONSECURE
 	select HAS_PM
 	select HAS_POWEROFF
 	select CORTEX_M_SYSTICK_RESET_BY_LPM if (PM && CORTEX_M_SYSTICK && \
@@ -46,7 +47,8 @@ config RTSS_HP
 	select BUILTIN_STACK_GUARD
 	select PINCTRL
 	select CLOCK_CONTROL
-	select HAS_ALIF_SE_SERVICES
+	# TODO: SE services are not supported in non-secure builds yet
+	select HAS_ALIF_SE_SERVICES if !TRUSTED_EXECUTION_NONSECURE
 	select HAS_PM
 	select HAS_POWEROFF
 	select CORTEX_M_SYSTICK_RESET_BY_LPM if (PM && CORTEX_M_SYSTICK && \

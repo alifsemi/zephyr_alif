@@ -1,0 +1,162 @@
+/* Copyright (c) 2026 Analog Devices, Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * Non-secure variant of the RTSS-HP board. TF-M runs in the secure state
+ * and Zephyr is built as the non-secure image.
+ *
+ * MRAM (HP region, 2M at 0x80200000), must match the TF-M flash_layout.h:
+ *   0x80200000 - 0x8021ffff  128K  BL2 (MCUboot)
+ *   0x80220000 - 0x8026ffff  320K  TF-M secure image primary slot
+ *   0x80270000 - 0x802effff  512K  Zephyr non-secure image primary slot
+ *   0x802f0000 - 0x802fffff   64K  Zephyr storage (non-secure)
+ *   0x80300000 - 0x8034ffff  320K  TF-M secure image secondary slot
+ *   0x80350000 - 0x803cffff  512K  Zephyr non-secure image secondary slot
+ *   0x803d0000 - 0x803dffff   64K  MCUboot scratch area (reserved)
+ *   0x803e0000 - 0x803fffff  128K  TF-M storage (PS, ITS, OTP/NV counters)
+ *
+ * DTCM (0x20000000, 1M, TGU block size 16K):
+ *   0x20000000 - 0x2000ffff   64K  TF-M secure data
+ *   0x20010000 - 0x200effff  896K  Zephyr non-secure data (zephyr,sram)
+ *   0x200f0000 - 0x200fffff   64K  Non-secure DMA window (.alif_ns sections)
+ *
+ * The dtcm node still describes the whole physical DTCM because it is used
+ * for local to global address translation.
+ */
+
+#include "alif_e8_dk_ae822fa0e5597xx0_rtss_hp.dts"
+
+/ {
+	chosen {
+		zephyr,code-partition = &slot0_ns_partition;
+		zephyr,sram = &dtcm_ns;
+		zephyr,entropy = &psa_rng;
+	};
+
+	dtcm_ns: memory@20010000 {
+		compatible = "mmio-sram";
+		reg = <0x20010000 DT_SIZE_K(896)>;
+	};
+
+	/* Random numbers come from the TF-M crypto partition */
+	psa_rng: psa-rng {
+		compatible = "zephyr,psa-crypto-rng";
+		status = "okay";
+	};
+};
+
+/* The Secure Enclave TRNG is not used from the non-secure state */
+&rng {
+	status = "disabled";
+};
+
+/*
+ * The power domains are controlled through the Secure Enclave services,
+ * which are not used from the non-secure state.
+ */
+&pd_syst {
+	status = "disabled";
+};
+
+&pd_sse700_aon {
+	status = "disabled";
+};
+
+/delete-node/ &ns;
+
+&{/soc} {
+	ns: ns@200f0000 {
+		compatible = "zephyr,memory-region";
+		/* Ensemble TGU Block Size(16KB) Aligned always */
+		reg = <0x200f0000 DT_SIZE_K(64)>;
+		zephyr,memory-region = "NON_SECURE0";
+	};
+};
+
+/*
+ * Non-secure MHU pair to the Secure Enclave, for when the SE services are
+ * supported from the non-secure state, see soc/alif/ensemble/Kconfig.
+ */
+&se_service {
+	mhuv2-send-node = <&seservice1s>;
+	mhuv2-recv-node = <&seservice1r>;
+};
+
+/* The first MHU pair to each core is secure only */
+&seservice0r {
+	status = "disabled";
+};
+
+&seservice0s {
+	status = "disabled";
+};
+
+&rtsshp_rtsshe_mhu0_r {
+	status = "disabled";
+};
+
+&rtsshe_rtsshp_mhu0_s {
+	status = "disabled";
+};
+
+&apss_rtsshe_mhu0_r {
+	status = "disabled";
+};
+
+&rtsshe_apss_mhu0_s {
+	status = "disabled";
+};
+
+&mram_storage {
+	/delete-node/ partitions;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		boot_partition: partition@200000 {
+			label = "mcuboot";
+			reg = <0x00200000 DT_SIZE_K(128)>;
+			read-only;
+		};
+		slot0_partition: partition@220000 {
+			label = "image-0";
+			reg = <0x00220000 DT_SIZE_K(320)>;
+		};
+		slot0_ns_partition: partition@270000 {
+			label = "image-0-nonsecure";
+			reg = <0x00270000 DT_SIZE_K(512)>;
+		};
+		storage_partition: partition@2f0000 {
+			label = "storage";
+			reg = <0x002f0000 DT_SIZE_K(64)>;
+		};
+		slot1_partition: partition@300000 {
+			label = "image-1";
+			reg = <0x00300000 DT_SIZE_K(320)>;
+		};
+		slot1_ns_partition: partition@350000 {
+			label = "image-1-nonsecure";
+			reg = <0x00350000 DT_SIZE_K(512)>;
+		};
+		scratch_partition: partition@3d0000 {
+			label = "image-scratch";
+			reg = <0x003d0000 DT_SIZE_K(64)>;
+		};
+		tfm_ps_partition: partition@3e0000 {
+			label = "tfm-ps";
+			reg = <0x003e0000 DT_SIZE_K(64)>;
+		};
+		tfm_its_partition: partition@3f0000 {
+			label = "tfm-its";
+			reg = <0x003f0000 DT_SIZE_K(48)>;
+		};
+		tfm_otp_partition: partition@3fc000 {
+			label = "tfm-otp";
+			reg = <0x003fc000 DT_SIZE_K(16)>;
+		};
+	};
+};

@@ -12,5 +12,9 @@ elseif(CONFIG_SOC_AE822FA0E5597XX0_APSS)
 board_runner_args(alif_flash "--device=AE822FA0E5597_A32")
 endif()
 
-include(${ZEPHYR_BASE}/boards/common/alif_flash.board.cmake)
+# The non-secure variants are programmed with the Alif Security Toolkit,
+# together with the BL2 and TF-M images, see the board documentation.
+if(NOT CONFIG_TRUSTED_EXECUTION_NONSECURE)
+  include(${ZEPHYR_BASE}/boards/common/alif_flash.board.cmake)
+endif()
 

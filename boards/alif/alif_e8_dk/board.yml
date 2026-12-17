@@ -4,4 +4,9 @@ board:
   vendor: alif
   socs:
   - name: 'ae822fa0e5597xx0'
+    variants:
+    - name: 'ns'
+      cpucluster: 'rtss_he'
+    - name: 'ns'
+      cpucluster: 'rtss_hp'
   - name: 'ae402fa0e5597xx0'

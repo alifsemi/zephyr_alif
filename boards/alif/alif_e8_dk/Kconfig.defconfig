@@ -1,0 +1,23 @@
+# Copyright (c) 2026 Analog Devices, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+if BOARD_ALIF_E8_DK_AE822FA0E5597XX0_RTSS_HE_NS || BOARD_ALIF_E8_DK_AE822FA0E5597XX0_RTSS_HP_NS
+
+# The NS image is linked into its own MRAM partition
+config USE_DT_CODE_PARTITION
+	default y
+
+config BUILD_WITH_TFM
+	default y
+
+config TFM_BOARD
+	default "alif/ensemble/e8/rtss_he" if RTSS_HE
+	default "alif/ensemble/e8/rtss_hp" if RTSS_HP
+
+# The vector table follows the MCUboot header and must be 2 KB aligned, the
+# TF-M platform uses a header of the same size.
+config ROM_START_OFFSET
+	default 0x800 if TFM_BL2
+
+endif # BOARD_ALIF_E8_DK_AE822FA0E5597XX0_RTSS_HE_NS || BOARD_ALIF_E8_DK_AE822FA0E5597XX0_RTSS_HP_NS

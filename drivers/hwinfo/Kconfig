@@ -74,6 +74,7 @@ config HWINFO_ALIF
 	bool "ALIF hwinfo"
 	default y
 	depends on SOC_FAMILY_ENSEMBLE || SOC_FAMILY_BALLETTO
+	depends on HAS_ALIF_SE_SERVICES
 	select HWINFO_HAS_DRIVER
 	help
 	  Enable ALIF hwinfo driver.

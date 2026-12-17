@@ -45,7 +45,18 @@
 #define MRAM_STORAGE_PARTITION_ADDR	DT_FIXED_PARTITION_ADDR(DT_NODELABEL(storage_partition))
 #define MRAM_STORAGE_PARTITION_SIZE	DT_REG_SIZE(DT_NODELABEL(storage_partition))
 
-#ifdef CONFIG_MCUBOOT
+#if defined(CONFIG_TRUSTED_EXECUTION_NONSECURE)
+/*
+ * Non-secure builds (e.g. with TF-M)
+ * Only the non-secure code partition is executable and only the storage
+ * partition is writable. The rest of MRAM is owned by the secure image.
+ */
+#define FLASH_MRAM_BASE_ADDR	DT_FIXED_PARTITION_ADDR(DT_CHOSEN(zephyr_code_partition))
+#define FLASH_MRAM_SIZE		DT_REG_SIZE(DT_CHOSEN(zephyr_code_partition))
+/* Writable region: storage only */
+#define DEVICE_MRAM_BASE_ADDR	MRAM_STORAGE_PARTITION_ADDR
+#define DEVICE_MRAM_SIZE	MRAM_STORAGE_PARTITION_SIZE
+#elif defined(CONFIG_MCUBOOT)
 /*
  * MCUBoot bootloader builds
  * MCUBoot executes from boot partition.
