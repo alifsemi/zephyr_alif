@@ -307,6 +307,34 @@
 		};
 	};
 
+	pinctrl_adc24:pinctrl_adc24 {
+		group0 {
+			pinmux = <PIN_P0_0__ANA_S0>,
+			<PIN_P0_1__ANA_S1>,
+			<PIN_P0_2__ANA_S2>,
+			<PIN_P0_3__ANA_S3>,
+			<PIN_P0_4__ANA_S4>,
+			<PIN_P0_5__ANA_S5>,
+			<PIN_P0_6__ANA_S6>,
+			<PIN_P0_7__ANA_S7>;
+			read-enable = < 0x1 >;
+		};
+	};
+
+	pinctrl_adc24_sleep:pinctrl_adc24_sleep {
+		group0 {
+			pinmux = <PIN_P0_0__GPIO>,
+			<PIN_P0_1__GPIO>,
+			<PIN_P0_2__GPIO>,
+			<PIN_P0_3__GPIO>,
+			<PIN_P0_4__GPIO>,
+			<PIN_P0_5__GPIO>,
+			<PIN_P0_6__GPIO>,
+			<PIN_P0_7__GPIO>;
+			read-enable = < 0x1 >;
+		};
+	};
+
 	pinctrl_cmp0: pinctrl_cmp0 {
 		group0 {
 			pinmux = <PIN_P0_0__ANA_S0>,
