@@ -414,6 +414,14 @@ static int pm_core_enter_deep_sleep_request_subsys_off(void)
 }
 
 #if defined(CONFIG_PM_S2RAM)
+/*
+ * In non-secure builds, the secure firmware owns the security configuration
+ * of the core, such as the SAU and the TGUs, and does not support resuming
+ * from suspend-to-RAM.
+ */
+BUILD_ASSERT(!IS_ENABLED(CONFIG_TRUSTED_EXECUTION_NONSECURE),
+	     "Suspend-to-RAM is not supported in non-secure builds");
+
 static int pm_suspend_to_ram(void)
 {
 	int ret;
