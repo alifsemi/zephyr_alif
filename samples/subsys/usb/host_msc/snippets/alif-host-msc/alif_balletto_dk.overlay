@@ -1,0 +1,30 @@
+/*
+ * Copyright (c) 2025 Alif Semiconductor
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Operate the on-chip DWC3 USB controller in HOST mode for the mass storage
+ * sample. E1C has no system SRAM0; the xHCI DMA pool is placed in the
+ * NON_SECURE0 TCM window (&ns). uhc_dwc3.c translates those CPU-local
+ * addresses to the DTCM global alias via local_to_global() so the USB DMA
+ * engine can reach them.
+ */
+
+#include <dt-bindings/misc/alif_aipm_common.h>
+
+/*
+ * Power-gate the USB PHY on at runtime (same requirement as the USB device
+ * samples), otherwise the controller cannot drive the bus.
+ */
+&aipm_run_default {
+	phy-pwr-gating = <(ALIF_PHY_GATE_LDO_MASK | ALIF_PHY_GATE_USB_MASK)>;
+};
+
+&ns {
+	status = "okay";
+};
+
+&usb {
+	compatible = "snps,dwc3-host";
+	memory-region = <&ns>;
+	status = "okay";
+};

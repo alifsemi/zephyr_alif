@@ -1,0 +1,44 @@
+# Copyright (c) 2025 Alif Semiconductor
+# SPDX-License-Identifier: Apache-2.0
+
+description: DesignWare USB DWC3 Host Controller
+
+compatible: "snps,dwc3-host"
+
+include: [base.yaml]
+
+properties:
+  reg:
+    required: true
+
+  interrupts:
+    required: true
+
+  clocks:
+    required: true
+
+  maximum-speed:
+    type: string
+    description: |
+      Maximum USB speed supported by the controller.
+
+  num-in-eps:
+    type: int
+    required: true
+    description: |
+      Number of configured IN endpoints including control endpoint.
+
+  num-out-eps:
+    type: int
+    required: true
+    description: |
+      Number of configured OUT endpoints including control endpoint.
+
+  memory-region:
+    type: phandle
+    description: |
+      Phandle to a zephyr,memory-region node providing DMA-accessible memory
+      for the controller's xHCI data structures (DCBAA, rings, contexts and
+      transfer buffers). Required on SoCs whose default RAM is not reachable
+      by the USB controller's DMA engine (e.g. CPU-local TCM). When omitted,
+      the structures are placed in ordinary .bss.

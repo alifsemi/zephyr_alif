@@ -1,0 +1,14 @@
+sample:
+  name: USB Host Mass Storage
+  description: >
+    Enumerate a USB flash drive in host mode via the DWC3 host controller and
+    mount a FAT filesystem on it using the host Mass Storage class driver.
+common:
+  tags: usb
+  harness: console
+tests:
+  sample.usb.host_msc:
+    build_only: true
+    platform_allow:
+      - alif_e8_dk/ae822fa0e5597xx0/rtss_hp
+      - alif_e1c_dk/ae1c1f4051920hh/rtss_he

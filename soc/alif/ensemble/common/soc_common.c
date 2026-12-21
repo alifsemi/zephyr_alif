@@ -441,7 +441,11 @@ static int soc_init(void)
 #endif
 
 #if DT_NODE_HAS_STATUS(DT_NODELABEL(usb), okay)
-	/* USB power on reset clear */
+	/* Enable 20 MHz reference clock (CLKEN_CLK_20M equivalent) */
+	sys_set_bits(CGU_CLK_ENA, BIT(22));
+	/* Enable USB peripheral clock (PERIPH_CLK_ENA_USB_CKEN) */
+	sys_set_bits(CLKCTRL_PER_MST_PERIPH_CLK_EN, BIT(20));
+	/* USB PHY power-on-reset clear */
 	sys_clear_bits(CLKCTRL_PER_MST_USB_CTRL2, BIT(8));
 #endif
 
