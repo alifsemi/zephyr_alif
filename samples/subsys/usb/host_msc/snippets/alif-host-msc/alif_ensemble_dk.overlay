@@ -1,0 +1,33 @@
+/*
+ * Copyright (c) 2025 Alif Semiconductor
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Operate the on-chip DWC3 USB controller in HOST mode for the mass storage
+ * sample. The base node (usb@48200000) is defined in the Ensemble SoC dtsi
+ * with the device-mode compatible "snps,dwc3" and status "disabled"; here we
+ * switch it to the host-mode compatible and enable it. All other properties
+ * (reg, clocks, interrupts, num-in-eps, num-out-eps, maximum-speed) are
+ * inherited from the SoC definition.
+ */
+
+#include <dt-bindings/misc/alif_aipm_common.h>
+
+/*
+ * Power-gate the USB PHY on at runtime (same requirement as the USB device
+ * samples), otherwise the controller cannot drive the bus.
+ */
+&aipm_run_default {
+	phy-pwr-gating = <(ALIF_PHY_GATE_LDO_MASK | ALIF_PHY_GATE_USB_MASK)>;
+};
+
+/*
+ * Place the xHCI DMA pool in system SRAM0 (0x02000000). The DWC3 DMA engine
+ * cannot reach M55-local DTCM (default .bss at 0x20000000) nor the NON_SECURE0
+ * TCM window (0x20018000); using those regions causes Host System Error (HSE),
+ * clears CRCR and makes Enable Slot time out.
+ */
+&usb {
+	compatible = "snps,dwc3-host";
+	memory-region = <&sram0>;
+	status = "okay";
+};

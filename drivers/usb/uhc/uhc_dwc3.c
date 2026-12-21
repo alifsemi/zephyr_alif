@@ -34,67 +34,77 @@
 #include <zephyr/drivers/usb/uhc.h>
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/usb/usb_ch9.h>
+#include <zephyr/linker/devicetree_regions.h>
 
 #include "uhc_common.h"
 #include "../common/usb_dwc3_hw.h"
+
+#if DT_NODE_EXISTS(DT_NODELABEL(dtcm)) && \
+	DT_NODE_HAS_PROP(DT_NODELABEL(dtcm), global_base)
+#include <soc_memory_map.h>
+/* TCM/NS pools use CPU-local VAs; USB DMA needs the global bus alias. */
+#define UHC_DMA_ADDR(p) ((uint32_t)local_to_global(p))
+#else
+#define UHC_DMA_ADDR(p) ((uint32_t)(uintptr_t)(p))
+#endif
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(uhc_dwc3, CONFIG_UHC_DRIVER_LOG_LEVEL);
 
 /* ---- xHCI register offsets (probed from hardware) ---- */
-#define XHCI_CAPLENGTH_OFF	0x000
-#define XHCI_OP_OFF		0x020  /* Operational registers */
-#define XHCI_PORT_OFF		0x420  /* Port 0 register set */
-#define XHCI_RT_OFF		0x440  /* Runtime registers */
-#define XHCI_DB_OFF		0x480  /* Doorbell registers */
+#define XHCI_CAPLENGTH_OFF		0x000
+#define XHCI_OP_OFF				0x020  /* Operational registers */
+#define XHCI_PORT_OFF			0x420  /* Port 0 register set */
+#define XHCI_RT_OFF				0x440  /* Runtime registers */
+#define XHCI_DB_OFF				0x480  /* Doorbell registers */
 
 /* xHCI Operational Register offsets (from operational base) */
-#define XHCI_USBCMD		0x00
-#define XHCI_USBSTS		0x04
-#define XHCI_PAGESIZE		0x08
-#define XHCI_DNCTRL		0x14
-#define XHCI_CRCR_LO		0x18
-#define XHCI_CRCR_HI		0x1C
-#define XHCI_DCBAAP_LO		0x30
-#define XHCI_DCBAAP_HI		0x34
-#define XHCI_CONFIG		0x38
+#define XHCI_USBCMD				0x00
+#define XHCI_USBSTS				0x04
+#define XHCI_PAGESIZE			0x08
+#define XHCI_DNCTRL				0x14
+#define XHCI_CRCR_LO			0x18
+#define XHCI_CRCR_HI			0x1C
+#define XHCI_DCBAAP_LO			0x30
+#define XHCI_DCBAAP_HI			0x34
+#define XHCI_CONFIG				0x38
 
 /* USBCMD bits */
-#define XHCI_CMD_RS		BIT(0)   /* Run/Stop */
-#define XHCI_CMD_HCRST		BIT(1)   /* Host Controller Reset */
-#define XHCI_CMD_INTE		BIT(2)   /* Interrupter Enable */
+#define XHCI_CMD_RS				BIT(0)   /* Run/Stop */
+#define XHCI_CMD_HCRST			BIT(1)   /* Host Controller Reset */
+#define XHCI_CMD_INTE			BIT(2)   /* Interrupter Enable */
 
 /* USBSTS bits */
-#define XHCI_STS_HCH		BIT(0)   /* HC Halted */
-#define XHCI_STS_CNR		BIT(11)  /* Controller Not Ready */
-#define XHCI_STS_EINT		BIT(3)   /* Event Interrupt */
+#define XHCI_STS_HCH			BIT(0)   /* HC Halted */
+#define XHCI_STS_CNR			BIT(11)  /* Controller Not Ready */
+#define XHCI_STS_EINT			BIT(3)   /* Event Interrupt */
 
 /* PORTSC bits */
-#define XHCI_PORTSC_CCS	BIT(0)
-#define XHCI_PORTSC_PED	BIT(1)
-#define XHCI_PORTSC_PR		BIT(4)
+#define XHCI_PORTSC_CCS			BIT(0)
+#define XHCI_PORTSC_PED			BIT(1)
+#define XHCI_PORTSC_PR			BIT(4)
 #define XHCI_PORTSC_PLS_MASK	(0xF << 5)
-#define XHCI_PORTSC_PLS(x)	(((x) & 0xF) << 5)
-#define XHCI_PORTSC_PP		BIT(9)
+#define XHCI_PORTSC_PLS(x)		(((x) & 0xF) << 5)
+#define XHCI_PORTSC_PP			BIT(9)
 #define XHCI_PORTSC_SPEED(v)	(((v) >> 10) & 0xF)
-#define XHCI_PORTSC_CSC	BIT(17)
-#define XHCI_PORTSC_PEC	BIT(18)
-#define XHCI_PORTSC_PRC	BIT(21)
+#define XHCI_PORTSC_CSC	BIT		(17)
+#define XHCI_PORTSC_PEC	BIT		(18)
+#define XHCI_PORTSC_PRC	BIT		(21)
 /* Preserve mask: bits that should not be accidentally cleared by W1C */
 #define XHCI_PORTSC_PRESERVE	(XHCI_PORTSC_PP | XHCI_PORTSC_PED)
 
-#define XHCI_SPEED_FS		1
-#define XHCI_SPEED_LS		2
-#define XHCI_SPEED_HS		3
+#define XHCI_SPEED_FS			1
+#define XHCI_SPEED_LS			2
+#define XHCI_SPEED_HS			3
 
 /* Runtime register offsets (from runtime base, interrupter 0) */
-#define XHCI_IMAN		0x20  /* Interrupter Management */
-#define XHCI_IMOD		0x24  /* Interrupter Moderation */
-#define XHCI_ERSTSZ		0x28  /* Event Ring Segment Table Size */
-#define XHCI_ERSTBA_LO		0x30  /* Event Ring Segment Table Base Address */
-#define XHCI_ERSTBA_HI		0x34
-#define XHCI_ERDP_LO		0x38  /* Event Ring Dequeue Pointer */
-#define XHCI_ERDP_HI		0x3C
+#define XHCI_IMAN				0x20  /* Interrupter Management */
+#define XHCI_IMOD				0x24  /* Interrupter Moderation */
+#define XHCI_ERSTSZ				0x28  /* Event Ring Segment Table Size */
+#define XHCI_ERSTBA_LO			0x30  /* Event Ring Segment Table Base Address */
+#define XHCI_ERSTBA_HI			0x34
+#define XHCI_ERDP_LO			0x38  /* Event Ring Dequeue Pointer */
+#define XHCI_ERDP_HI			0x3C
 
 /* ---- xHCI TRB (Transfer Request Block) ---- */
 struct xhci_trb {
@@ -105,36 +115,36 @@ struct xhci_trb {
 } __aligned(16);
 
 /* TRB types (bits [15:10] of control) */
-#define TRB_TYPE(t)		(((t) & 0x3F) << 10)
-#define TRB_TYPE_GET(c)		(((c) >> 10) & 0x3F)
+#define TRB_TYPE(t)				(((t) & 0x3F) << 10)
+#define TRB_TYPE_GET(c)			(((c) >> 10) & 0x3F)
 
-#define TRB_NORMAL		1
-#define TRB_SETUP		2
-#define TRB_DATA		3
-#define TRB_STATUS		4
-#define TRB_LINK		6
-#define TRB_ENABLE_SLOT		9
-#define TRB_ADDRESS_DEVICE	11
-#define TRB_DISABLE_SLOT	10
-#define TRB_NOOP_CMD		23
-#define TRB_TRANSFER_EVENT	32
-#define TRB_CMD_COMPLETION	33
+#define TRB_NORMAL				1
+#define TRB_SETUP				2
+#define TRB_DATA				3
+#define TRB_STATUS				4
+#define TRB_LINK				6
+#define TRB_ENABLE_SLOT			9
+#define TRB_ADDRESS_DEVICE		11
+#define TRB_DISABLE_SLOT		10
+#define TRB_NOOP_CMD			23
+#define TRB_TRANSFER_EVENT		32
+#define TRB_CMD_COMPLETION		33
 #define TRB_PORT_STATUS_CHANGE	34
 
 /* TRB control flags */
-#define TRB_CYCLE		BIT(0)
-#define TRB_IOC			BIT(5)   /* Interrupt on Completion */
-#define TRB_IDT			BIT(6)   /* Immediate Data */
-#define TRB_BSR			BIT(9)   /* Block Set Address Request */
-#define TRB_DIR_IN		BIT(16)  /* Data direction for Setup TRB */
-#define TRB_TRT_NO_DATA		0
-#define TRB_TRT_OUT		(2 << 16)
-#define TRB_TRT_IN		(3 << 16)
+#define TRB_CYCLE				BIT(0)
+#define TRB_IOC					BIT(5)   /* Interrupt on Completion */
+#define TRB_IDT					BIT(6)   /* Immediate Data */
+#define TRB_BSR					BIT(9)   /* Block Set Address Request */
+#define TRB_DIR_IN				BIT(16)  /* Data direction for Setup TRB */
+#define TRB_TRT_NO_DATA			0
+#define TRB_TRT_OUT				(2 << 16)
+#define TRB_TRT_IN				(3 << 16)
 
 /* TRB completion codes (bits [31:24] of status) */
-#define TRB_COMP_CODE(s)	(((s) >> 24) & 0xFF)
-#define TRB_COMP_SUCCESS	1
-#define TRB_COMP_SHORT_PKT	13
+#define TRB_COMP_CODE(s)		(((s) >> 24) & 0xFF)
+#define TRB_COMP_SUCCESS		1
+#define TRB_COMP_SHORT_PKT		13
 
 /* ---- xHCI Slot/Endpoint Context (64 bytes each when CSZ=1) ---- */
 struct xhci_slot_ctx {
@@ -168,60 +178,88 @@ struct xhci_erst_entry {
 #define EP0_RING_SIZE		32  /* TRBs in EP0 transfer ring */
 
 /* Link TRB Toggle Cycle bit - tells controller to toggle its CCS on follow */
-#define TRB_TC			BIT(1)
+#define TRB_TC				BIT(1)
 #define MAX_SLOTS_EN		1   /* We only need 1 slot for enumeration */
 
 /* ---- Static DMA-accessible buffers ---- */
-/* Must be in shared SRAM (not DTCM) so USB DMA engine can access them.
- * On Alif Ensemble, SRAM0 at 0x02000000 is globally bus-accessible.
- * DTCM (default .bss) is M55-local and NOT reachable by USB DMA.
+/* All xHCI DMA structures are grouped into a single pool so the DMA memory is
+ * one contiguous, size-checked block with a single alignment anchor.
+ * Per-member __aligned(64) preserves the xHCI 64-byte alignment requirement
+ * for the DCBAA, rings, ERST and contexts.
+ *
+ * The pool must live in memory the USB controller's DMA engine can reach,
+ * which is not the CPU-local TCM used for the default .bss on some SoCs. The
+ * region is selected from devicetree: point the controller node's
+ * "memory-region" phandle at a zephyr,memory-region and the pool is linked
+ * there via the standard LINKER_DT_NODE_REGION_NAME() section. When no
+ * memory-region is given it falls back to ordinary .bss. This keeps the
+ * driver SoC-agnostic. On Alif E8 use system SRAM0 (0x02000000). On E1C
+ * (no SRAM0) use NON_SECURE0 (&ns); UHC_DMA_ADDR()/local_to_global() maps
+ * TCM-local pointers to the bus-visible DTCM global alias.
  */
-#define UHC_DMA_SECTION __attribute__((section(".sram0.bss.uhc_dma")))
+#define UHC_DMA_SECTION							\
+	COND_CODE_1(DT_INST_NODE_HAS_PROP(0, memory_region),		\
+		(__attribute__((__section__(LINKER_DT_NODE_REGION_NAME(	\
+			DT_INST_PHANDLE(0, memory_region)))))),		\
+		())
 
-/* Device Context Base Address Array: (MaxSlots+1) entries × 8 bytes */
-static uint32_t dcbaa[(MAX_SLOTS_EN + 1) * 2] __aligned(64) UHC_DMA_SECTION;
+/* TRBs in the bulk IN/OUT transfer rings */
+#define BULK_RING_SIZE		16
 
-/* Command Ring */
-static struct xhci_trb cmd_ring[CMD_RING_SIZE + 1] __aligned(64) UHC_DMA_SECTION;
+struct uhc_dma_pool {
+	/* Device Context Base Address Array: (MaxSlots+1) entries x 8 bytes */
+	uint32_t dcbaa[(MAX_SLOTS_EN + 1) * 2] __aligned(64);
+
+	/* Command Ring */
+	struct xhci_trb cmd_ring[CMD_RING_SIZE + 1] __aligned(64);
+
+	/* Event Ring + Event Ring Segment Table */
+	struct xhci_trb evt_ring[EVT_RING_SIZE] __aligned(64);
+	struct xhci_erst_entry erst[1] __aligned(64);
+
+	/* EP0 Transfer Ring for slot 1 */
+	struct xhci_trb ep0_ring[EP0_RING_SIZE + 1] __aligned(64);
+
+	/* Device Context for slot 1 (Slot + 31 EP contexts, 64 bytes each) */
+	uint8_t dev_ctx_buf[32 * 64] __aligned(64);
+
+	/* Input Context (Input Control + Slot + 31 EPs, 64 bytes each) */
+	uint8_t input_ctx_buf[33 * 64] __aligned(64);
+
+	/* Data buffer for USB control transfers (config desc up to 256 bytes) */
+	uint8_t xfer_data_buf[256] __aligned(64);
+
+	/* Bulk IN/OUT transfer rings */
+	struct xhci_trb bulk_in_ring[BULK_RING_SIZE + 1] __aligned(64);
+	struct xhci_trb bulk_out_ring[BULK_RING_SIZE + 1] __aligned(64);
+
+	/* Bulk data buffers. Sized for one High-Speed bulk max-packet (512 B),
+	 * which also holds a single 512-byte mass-storage logical block, a
+	 * 31-byte Command Block Wrapper or a 13-byte Command Status Wrapper.
+	 */
+	uint8_t bulk_in_buf[512] __aligned(64);
+	uint8_t bulk_out_buf[512] __aligned(64);
+};
+
+/* Single centralized pool of all xHCI DMA memory. Struct alignment is 64 bytes
+ * (largest member alignment); the whole pool stays within one 64 KB block so no
+ * ring segment crosses a 64 KB boundary (an xHCI requirement).
+ */
+static struct uhc_dma_pool dma __aligned(64) UHC_DMA_SECTION;
+BUILD_ASSERT(sizeof(struct uhc_dma_pool) <= 64 * 1024,
+	     "xHCI DMA pool must fit within a single 64 KB block");
+
+/* Ring bookkeeping (CPU-only state, not DMA-visible; kept out of the pool) */
 static uint8_t cmd_ring_cycle = 1;
 static uint8_t cmd_ring_enq;
-
-/* Event Ring */
-static struct xhci_trb evt_ring[EVT_RING_SIZE] __aligned(64) UHC_DMA_SECTION;
-static struct xhci_erst_entry erst[1] __aligned(64) UHC_DMA_SECTION;
 static uint8_t evt_ring_cycle = 1;
 static uint8_t evt_ring_deq;
-
-/* EP0 Transfer Ring for slot 1 */
-static struct xhci_trb ep0_ring[EP0_RING_SIZE + 1] __aligned(64) UHC_DMA_SECTION;
 static uint8_t ep0_ring_cycle = 1;
 static uint8_t ep0_ring_enq;
-
-/* Device Context for slot 1 (Slot + 31 EP contexts, each 64 bytes = 2048 bytes) */
-static uint8_t dev_ctx_buf[32 * 64] __aligned(64) UHC_DMA_SECTION;
-
-/* Input Context (Input Control + Slot + 31 EPs, each 64 bytes) */
-static uint8_t input_ctx_buf[33 * 64] __aligned(64) UHC_DMA_SECTION;
-
-/* Data buffer for USB control transfers (config descriptor can be up to 256 bytes) */
-static uint8_t xfer_data_buf[256] __aligned(64) UHC_DMA_SECTION;
-
-/* Bulk IN/OUT transfer rings */
-#define BULK_RING_SIZE		16
-static struct xhci_trb bulk_in_ring[BULK_RING_SIZE + 1] __aligned(64) UHC_DMA_SECTION;
 static uint8_t bulk_in_cycle = 1;
 static uint8_t bulk_in_enq;
-
-static struct xhci_trb bulk_out_ring[BULK_RING_SIZE + 1] __aligned(64) UHC_DMA_SECTION;
 static uint8_t bulk_out_cycle = 1;
 static uint8_t bulk_out_enq;
-
-/* Bulk data buffers. Sized for one High-Speed bulk max-packet (512 B),
- * which also holds a single 512-byte mass-storage logical block, a 31-byte
- * Command Block Wrapper or a 13-byte Command Status Wrapper.
- */
-static uint8_t bulk_in_buf[512] __aligned(64) UHC_DMA_SECTION;
-static uint8_t bulk_out_buf[512] __aligned(64) UHC_DMA_SECTION;
 
 /* ---- Thread stack ---- */
 #define UHC_DWC3_STACK_SIZE	4096
@@ -309,12 +347,12 @@ static inline void xhci_portsc_write(const struct uhc_dwc3_config *cfg, uint32_t
 
 static void cmd_ring_init(void)
 {
-	memset(cmd_ring, 0, sizeof(cmd_ring));
+	memset(dma.cmd_ring, 0, sizeof(dma.cmd_ring));
 	/* Link TRB: TC=1 so controller toggles cycle on follow, C=0 initially */
-	cmd_ring[CMD_RING_SIZE].param_lo = (uint32_t)cmd_ring;
-	cmd_ring[CMD_RING_SIZE].param_hi = 0;
-	cmd_ring[CMD_RING_SIZE].status = 0;
-	cmd_ring[CMD_RING_SIZE].control = TRB_TYPE(TRB_LINK) | TRB_TC;
+	dma.cmd_ring[CMD_RING_SIZE].param_lo = UHC_DMA_ADDR(dma.cmd_ring);
+	dma.cmd_ring[CMD_RING_SIZE].param_hi = 0;
+	dma.cmd_ring[CMD_RING_SIZE].status = 0;
+	dma.cmd_ring[CMD_RING_SIZE].control = TRB_TYPE(TRB_LINK) | TRB_TC;
 	cmd_ring_cycle = 1;
 	cmd_ring_enq = 0;
 }
@@ -322,7 +360,7 @@ static void cmd_ring_init(void)
 static void cmd_ring_enqueue(uint32_t p_lo, uint32_t p_hi,
 			     uint32_t status, uint32_t control)
 {
-	struct xhci_trb *trb = &cmd_ring[cmd_ring_enq];
+	struct xhci_trb *trb = &dma.cmd_ring[cmd_ring_enq];
 
 	trb->param_lo = p_lo;
 	trb->param_hi = p_hi;
@@ -336,10 +374,10 @@ static void cmd_ring_enqueue(uint32_t p_lo, uint32_t p_hi,
 	cmd_ring_enq++;
 	if (cmd_ring_enq >= CMD_RING_SIZE) {
 		/* Arm Link TRB: set C=current cycle so controller follows it */
-		cmd_ring[CMD_RING_SIZE].control =
+		dma.cmd_ring[CMD_RING_SIZE].control =
 			TRB_TYPE(TRB_LINK) | TRB_TC |
 			(cmd_ring_cycle ? TRB_CYCLE : 0);
-		sys_cache_data_flush_range(&cmd_ring[CMD_RING_SIZE],
+		sys_cache_data_flush_range(&dma.cmd_ring[CMD_RING_SIZE],
 					   sizeof(struct xhci_trb));
 		cmd_ring_cycle ^= 1;
 		cmd_ring_enq = 0;
@@ -350,11 +388,11 @@ static void cmd_ring_enqueue(uint32_t p_lo, uint32_t p_hi,
 
 static void ep0_ring_init(void)
 {
-	memset(ep0_ring, 0, sizeof(ep0_ring));
-	ep0_ring[EP0_RING_SIZE].param_lo = (uint32_t)ep0_ring;
-	ep0_ring[EP0_RING_SIZE].param_hi = 0;
-	ep0_ring[EP0_RING_SIZE].status = 0;
-	ep0_ring[EP0_RING_SIZE].control = TRB_TYPE(TRB_LINK) | TRB_TC;
+	memset(dma.ep0_ring, 0, sizeof(dma.ep0_ring));
+	dma.ep0_ring[EP0_RING_SIZE].param_lo = UHC_DMA_ADDR(dma.ep0_ring);
+	dma.ep0_ring[EP0_RING_SIZE].param_hi = 0;
+	dma.ep0_ring[EP0_RING_SIZE].status = 0;
+	dma.ep0_ring[EP0_RING_SIZE].control = TRB_TYPE(TRB_LINK) | TRB_TC;
 	ep0_ring_cycle = 1;
 	ep0_ring_enq = 0;
 }
@@ -362,7 +400,7 @@ static void ep0_ring_init(void)
 static void ep0_ring_enqueue(uint32_t p_lo, uint32_t p_hi,
 			     uint32_t status, uint32_t control)
 {
-	struct xhci_trb *trb = &ep0_ring[ep0_ring_enq];
+	struct xhci_trb *trb = &dma.ep0_ring[ep0_ring_enq];
 
 	trb->param_lo = p_lo;
 	trb->param_hi = p_hi;
@@ -375,10 +413,10 @@ static void ep0_ring_enqueue(uint32_t p_lo, uint32_t p_hi,
 	ep0_ring_enq++;
 	if (ep0_ring_enq >= EP0_RING_SIZE) {
 		/* Arm Link TRB: set C=current cycle so controller follows it */
-		ep0_ring[EP0_RING_SIZE].control =
+		dma.ep0_ring[EP0_RING_SIZE].control =
 			TRB_TYPE(TRB_LINK) | TRB_TC |
 			(ep0_ring_cycle ? TRB_CYCLE : 0);
-		sys_cache_data_flush_range(&ep0_ring[EP0_RING_SIZE],
+		sys_cache_data_flush_range(&dma.ep0_ring[EP0_RING_SIZE],
 					   sizeof(struct xhci_trb));
 		ep0_ring_cycle ^= 1;
 		ep0_ring_enq = 0;
@@ -389,12 +427,12 @@ static void ep0_ring_enqueue(uint32_t p_lo, uint32_t p_hi,
 
 static void evt_ring_init(void)
 {
-	memset(evt_ring, 0, sizeof(evt_ring));
-	memset(erst, 0, sizeof(erst));
+	memset(dma.evt_ring, 0, sizeof(dma.evt_ring));
+	memset(dma.erst, 0, sizeof(dma.erst));
 
-	erst[0].seg_addr_lo = (uint32_t)evt_ring;
-	erst[0].seg_addr_hi = 0;
-	erst[0].seg_size = EVT_RING_SIZE;
+	dma.erst[0].seg_addr_lo = UHC_DMA_ADDR(dma.evt_ring);
+	dma.erst[0].seg_addr_hi = 0;
+	dma.erst[0].seg_size = EVT_RING_SIZE;
 
 	evt_ring_cycle = 1;
 	evt_ring_deq = 0;
@@ -402,7 +440,7 @@ static void evt_ring_init(void)
 
 static struct xhci_trb *evt_ring_peek(void)
 {
-	struct xhci_trb *trb = &evt_ring[evt_ring_deq];
+	struct xhci_trb *trb = &dma.evt_ring[evt_ring_deq];
 
 	/* Invalidate cache to see what xHCI DMA actually wrote */
 	sys_cache_data_invd_range(trb, sizeof(*trb));
@@ -448,7 +486,7 @@ static struct xhci_trb *evt_ring_wait(const struct uhc_dwc3_config *cfg,
 /* Update ERDP to tell controller we consumed events */
 static void evt_ring_update_erdp(const struct uhc_dwc3_config *cfg)
 {
-	uint32_t addr = (uint32_t)&evt_ring[evt_ring_deq];
+	uint32_t addr = UHC_DMA_ADDR(&dma.evt_ring[evt_ring_deq]);
 
 	/* Set EHB (Event Handler Busy) bit to clear it */
 	xhci_rt_write(cfg, XHCI_ERDP_LO, addr | BIT(3));
@@ -459,22 +497,22 @@ static void evt_ring_update_erdp(const struct uhc_dwc3_config *cfg)
 
 static void bulk_in_ring_init(void)
 {
-	memset(bulk_in_ring, 0, sizeof(bulk_in_ring));
-	bulk_in_ring[BULK_RING_SIZE].param_lo = (uint32_t)bulk_in_ring;
-	bulk_in_ring[BULK_RING_SIZE].param_hi = 0;
-	bulk_in_ring[BULK_RING_SIZE].status = 0;
-	bulk_in_ring[BULK_RING_SIZE].control = TRB_TYPE(TRB_LINK) | TRB_TC;
+	memset(dma.bulk_in_ring, 0, sizeof(dma.bulk_in_ring));
+	dma.bulk_in_ring[BULK_RING_SIZE].param_lo = UHC_DMA_ADDR(dma.bulk_in_ring);
+	dma.bulk_in_ring[BULK_RING_SIZE].param_hi = 0;
+	dma.bulk_in_ring[BULK_RING_SIZE].status = 0;
+	dma.bulk_in_ring[BULK_RING_SIZE].control = TRB_TYPE(TRB_LINK) | TRB_TC;
 	bulk_in_cycle = 1;
 	bulk_in_enq = 0;
 }
 
 static void bulk_out_ring_init(void)
 {
-	memset(bulk_out_ring, 0, sizeof(bulk_out_ring));
-	bulk_out_ring[BULK_RING_SIZE].param_lo = (uint32_t)bulk_out_ring;
-	bulk_out_ring[BULK_RING_SIZE].param_hi = 0;
-	bulk_out_ring[BULK_RING_SIZE].status = 0;
-	bulk_out_ring[BULK_RING_SIZE].control = TRB_TYPE(TRB_LINK) | TRB_TC;
+	memset(dma.bulk_out_ring, 0, sizeof(dma.bulk_out_ring));
+	dma.bulk_out_ring[BULK_RING_SIZE].param_lo = UHC_DMA_ADDR(dma.bulk_out_ring);
+	dma.bulk_out_ring[BULK_RING_SIZE].param_hi = 0;
+	dma.bulk_out_ring[BULK_RING_SIZE].status = 0;
+	dma.bulk_out_ring[BULK_RING_SIZE].control = TRB_TYPE(TRB_LINK) | TRB_TC;
 	bulk_out_cycle = 1;
 	bulk_out_enq = 0;
 }
@@ -520,11 +558,11 @@ static int xhci_control_transfer(const struct uhc_dwc3_config *cfg,
 	if (wLength > 0 && data != NULL) {
 		if (!is_in) {
 			/* OUT: copy data to DMA buffer and flush */
-			memcpy(xfer_data_buf, data, wLength);
+			memcpy(dma.xfer_data_buf, data, wLength);
 		} else {
-			memset(xfer_data_buf, 0, wLength);
+			memset(dma.xfer_data_buf, 0, wLength);
 		}
-		sys_cache_data_flush_range(xfer_data_buf, sizeof(xfer_data_buf));
+		sys_cache_data_flush_range(dma.xfer_data_buf, sizeof(dma.xfer_data_buf));
 	}
 
 	/* Setup TRB */
@@ -540,7 +578,7 @@ static int xhci_control_transfer(const struct uhc_dwc3_config *cfg,
 	if (wLength > 0) {
 		uint32_t dir = is_in ? TRB_DIR_IN : 0;
 
-		ep0_ring_enqueue((uint32_t)xfer_data_buf, 0, wLength,
+		ep0_ring_enqueue(UHC_DMA_ADDR(dma.xfer_data_buf), 0, wLength,
 				 TRB_TYPE(TRB_DATA) | dir | TRB_IOC);
 	}
 
@@ -597,8 +635,8 @@ static int xhci_control_transfer(const struct uhc_dwc3_config *cfg,
 	}
 
 	if (is_in && wLength > 0 && data != NULL) {
-		sys_cache_data_invd_range(xfer_data_buf, sizeof(xfer_data_buf));
-		memcpy(data, xfer_data_buf, wLength - residual);
+		sys_cache_data_invd_range(dma.xfer_data_buf, sizeof(dma.xfer_data_buf));
+		memcpy(data, dma.xfer_data_buf, wLength - residual);
 	}
 
 	return (int)(wLength - residual);
@@ -653,7 +691,23 @@ static void dwc3_configure_phy(uintptr_t base)
 	reg &= ~(USB_GUSB2PHYCFG_PHYIF_MASK | USB_GUSB2PHYCFG_USBTRDTIM_MASK);
 	reg |= USB_GUSB2PHYCFG_PHYIF(UTMI_PHYIF_8_BIT) |
 	       USB_GUSB2PHYCFG_USBTRDTIM(USBTRDTIM_UTMI_8_BIT);
+	/* Keep the USB2 PHY out of suspend/L1: a suspended PHY does not sense
+	 * the downstream device's D+ pull-up, so the root port never reports
+	 * a connection (PORTSC.CCS stays 0). Clearing SUSPHY/ENBLSLPM mirrors
+	 * the device-mode init and is required for host-side connect detection.
+	 */
+	reg &= ~(USB_GUSB2PHYCFG_SUSPHY | USB_GUSB2PHYCFG_ENBLSLPM);
 	regs->GUSB2PHYCFG0 = reg;
+
+	/* Program the frame-length adjustment for the 30 MHz reference clock,
+	 * matching the device-mode controller init.
+	 */
+	reg = regs->GFLADJ;
+	if ((reg & USB_GFLADJ_30MHZ_MASK) != USB_GFLADJ_DEFAULT_VALUE) {
+		reg &= ~USB_GFLADJ_30MHZ_MASK;
+		reg |= USB_GFLADJ_30MHZ_SDBND_SEL | USB_GFLADJ_DEFAULT_VALUE;
+		regs->GFLADJ = reg;
+	}
 }
 
 static void dwc3_configure_host_params(uintptr_t base)
@@ -677,15 +731,23 @@ static int xhci_controller_init(const struct uhc_dwc3_config *cfg)
 	uint32_t sts;
 
 	/* Log DMA buffer addresses for debugging */
-	LOG_INF("DMA buffer addresses:");
-	LOG_INF("  dcbaa:     %p", (void *)dcbaa);
-	LOG_INF("  cmd_ring:  %p", (void *)cmd_ring);
-	LOG_INF("  evt_ring:  %p", (void *)evt_ring);
-	LOG_INF("  erst:      %p", (void *)erst);
-	LOG_INF("  ep0_ring:  %p", (void *)ep0_ring);
-	LOG_INF("  dev_ctx:   %p", (void *)dev_ctx_buf);
-	LOG_INF("  input_ctx: %p", (void *)input_ctx_buf);
-	LOG_INF("  xfer_data: %p", (void *)xfer_data_buf);
+	LOG_INF("DMA buffer addresses (CPU / bus):");
+	LOG_INF("  dma.dcbaa:     %p / 0x%08x", (void *)dma.dcbaa,
+		UHC_DMA_ADDR(dma.dcbaa));
+	LOG_INF("  dma.cmd_ring:  %p / 0x%08x", (void *)dma.cmd_ring,
+		UHC_DMA_ADDR(dma.cmd_ring));
+	LOG_INF("  dma.evt_ring:  %p / 0x%08x", (void *)dma.evt_ring,
+		UHC_DMA_ADDR(dma.evt_ring));
+	LOG_INF("  dma.erst:      %p / 0x%08x", (void *)dma.erst,
+		UHC_DMA_ADDR(dma.erst));
+	LOG_INF("  dma.ep0_ring:  %p / 0x%08x", (void *)dma.ep0_ring,
+		UHC_DMA_ADDR(dma.ep0_ring));
+	LOG_INF("  dev_ctx:       %p / 0x%08x", (void *)dma.dev_ctx_buf,
+		UHC_DMA_ADDR(dma.dev_ctx_buf));
+	LOG_INF("  input_ctx:     %p / 0x%08x", (void *)dma.input_ctx_buf,
+		UHC_DMA_ADDR(dma.input_ctx_buf));
+	LOG_INF("  xfer_data:     %p / 0x%08x", (void *)dma.xfer_data_buf,
+		UHC_DMA_ADDR(dma.xfer_data_buf));
 
 	/* Wait for Controller Not Ready to clear */
 	for (int i = 0; i < 1000; i++) {
@@ -764,26 +826,26 @@ static int xhci_controller_init(const struct uhc_dwc3_config *cfg)
 	}
 
 	/* Initialize data structures */
-	memset(dcbaa, 0, sizeof(dcbaa));
+	memset(dma.dcbaa, 0, sizeof(dma.dcbaa));
 	cmd_ring_init();
 	evt_ring_init();
 	ep0_ring_init();
 
 	/* Flush all DMA buffers to SRAM after initialization */
-	sys_cache_data_flush_range(dcbaa, sizeof(dcbaa));
-	sys_cache_data_flush_range(cmd_ring, sizeof(cmd_ring));
-	sys_cache_data_flush_range(evt_ring, sizeof(evt_ring));
-	sys_cache_data_flush_range(erst, sizeof(erst));
-	sys_cache_data_flush_range(ep0_ring, sizeof(ep0_ring));
-	sys_cache_data_flush_range(dev_ctx_buf, sizeof(dev_ctx_buf));
-	sys_cache_data_flush_range(input_ctx_buf, sizeof(input_ctx_buf));
+	sys_cache_data_flush_range(dma.dcbaa, sizeof(dma.dcbaa));
+	sys_cache_data_flush_range(dma.cmd_ring, sizeof(dma.cmd_ring));
+	sys_cache_data_flush_range(dma.evt_ring, sizeof(dma.evt_ring));
+	sys_cache_data_flush_range(dma.erst, sizeof(dma.erst));
+	sys_cache_data_flush_range(dma.ep0_ring, sizeof(dma.ep0_ring));
+	sys_cache_data_flush_range(dma.dev_ctx_buf, sizeof(dma.dev_ctx_buf));
+	sys_cache_data_flush_range(dma.input_ctx_buf, sizeof(dma.input_ctx_buf));
 
 	/* Set DCBAAP */
-	xhci_op_write(cfg, XHCI_DCBAAP_LO, (uint32_t)dcbaa);
+	xhci_op_write(cfg, XHCI_DCBAAP_LO, UHC_DMA_ADDR(dma.dcbaa));
 	xhci_op_write(cfg, XHCI_DCBAAP_HI, 0);
 
 	/* Set Command Ring Control Register (must be written while halted!) */
-	uint32_t crcr_val = (uint32_t)cmd_ring | cmd_ring_cycle;
+	uint32_t crcr_val = UHC_DMA_ADDR(dma.cmd_ring) | cmd_ring_cycle;
 
 	xhci_op_write(cfg, XHCI_CRCR_LO, crcr_val);
 	xhci_op_write(cfg, XHCI_CRCR_HI, 0);
@@ -793,30 +855,30 @@ static int xhci_controller_init(const struct uhc_dwc3_config *cfg)
 
 	LOG_INF("CRCR write: 0x%08x, readback: 0x%08x %s",
 		crcr_val, crcr_rb,
-		(crcr_rb & ~0x7) == ((uint32_t)cmd_ring & ~0x7) ? "OK" : "MISMATCH!");
+		(crcr_rb & ~0x7) == (UHC_DMA_ADDR(dma.cmd_ring) & ~0x7) ? "OK" : "MISMATCH!");
 
 	/* Set CONFIG.MaxSlotsEn */
 	xhci_op_write(cfg, XHCI_CONFIG, MAX_SLOTS_EN);
 
 	/* Set up Event Ring: ERSTSZ, ERDP, ERSTBA */
 	xhci_rt_write(cfg, XHCI_ERSTSZ, 1);
-	xhci_rt_write(cfg, XHCI_ERDP_LO, (uint32_t)evt_ring);
+	xhci_rt_write(cfg, XHCI_ERDP_LO, UHC_DMA_ADDR(dma.evt_ring));
 	xhci_rt_write(cfg, XHCI_ERDP_HI, 0);
 	/* ERSTBA must be written last (it triggers HW to load the table) */
-	xhci_rt_write(cfg, XHCI_ERSTBA_LO, (uint32_t)erst);
+	xhci_rt_write(cfg, XHCI_ERSTBA_LO, UHC_DMA_ADDR(dma.erst));
 	xhci_rt_write(cfg, XHCI_ERSTBA_HI, 0);
 
 	/* Readback verify event ring setup */
 	LOG_INF("Event ring setup readback:");
 	LOG_INF("  ERSTSZ:    %u (expect 1)", xhci_rt_read(cfg, XHCI_ERSTSZ));
 	LOG_INF("  ERDP_LO:   0x%08x (expect 0x%08x)",
-		xhci_rt_read(cfg, XHCI_ERDP_LO), (uint32_t)evt_ring);
+		xhci_rt_read(cfg, XHCI_ERDP_LO), UHC_DMA_ADDR(dma.evt_ring));
 	LOG_INF("  ERSTBA_LO: 0x%08x (expect 0x%08x)",
-		xhci_rt_read(cfg, XHCI_ERSTBA_LO), (uint32_t)erst);
+		xhci_rt_read(cfg, XHCI_ERSTBA_LO), UHC_DMA_ADDR(dma.erst));
 
 	/* Verify ERST contents */
 	LOG_INF("  ERST[0]: addr=0x%08x size=%u",
-		erst[0].seg_addr_lo, erst[0].seg_size);
+		dma.erst[0].seg_addr_lo, dma.erst[0].seg_size);
 
 	/* Readback CRCR while still halted */
 	LOG_INF("CRCR readback (halted): LO=0x%08x HI=0x%08x",
@@ -843,9 +905,13 @@ static int xhci_controller_init(const struct uhc_dwc3_config *cfg)
 				cmd, sts);
 			if (sts & BIT(2)) {
 				LOG_ERR("HSE (Host System Error) after start!");
+				LOG_ERR("DMA pool at %p - is memory-region bus-accessible?",
+					(void *)&dma);
+				return -EIO;
 			}
 			if (!(cmd & XHCI_CMD_RS)) {
 				LOG_ERR("RS bit cleared after start (controller halted)");
+				return -EIO;
 			}
 			return 0;
 		}
@@ -873,18 +939,47 @@ static int xhci_port_reset(const struct uhc_dwc3_config *cfg)
 
 	LOG_INF("Pre-reset: USBCMD=0x%08x USBSTS=0x%08x", usbcmd, usbsts);
 
-	if (!(usbcmd & XHCI_CMD_RS)) {
-		LOG_WRN("xHCI not running (RS=0), starting...");
-		xhci_op_write(cfg, XHCI_USBCMD, usbcmd | XHCI_CMD_RS | XHCI_CMD_INTE);
-		k_busy_wait(10000);
-		usbcmd = xhci_op_read(cfg, XHCI_USBCMD);
-		usbsts = xhci_op_read(cfg, XHCI_USBSTS);
-		LOG_INF("After start: USBCMD=0x%08x USBSTS=0x%08x", usbcmd, usbsts);
+	if (usbsts & BIT(2)) {
+		LOG_ERR("Host System Error set (USBSTS=0x%08x); re-init controller",
+			usbsts);
+		return -EIO;
+	}
+
+	if (!(usbcmd & XHCI_CMD_RS) || (usbsts & XHCI_STS_HCH)) {
+		LOG_ERR("xHCI not running (USBCMD=0x%08x USBSTS=0x%08x)",
+			usbcmd, usbsts);
+		return -EIO;
 	}
 
 	portsc = xhci_portsc_read(cfg);
+
+	/* Ensure Port Power is enabled. When the controller implements Port
+	 * Power Control (HCCPARAMS.PPC=1) the port stays unpowered until
+	 * software sets PP=1, so CCS never asserts and no device is detected.
+	 * Set PP (preserving other non-W1C bits), then wait for VBUS to ramp
+	 * and the connection to debounce before sampling CCS.
+	 */
+	if (!(portsc & XHCI_PORTSC_PP)) {
+		uint32_t pp = portsc & ~XHCI_PORTSC_W1C_BITS;
+
+		pp &= ~XHCI_PORTSC_PED;
+		pp |= XHCI_PORTSC_PP;
+		xhci_portsc_write(cfg, pp);
+		LOG_INF("Port power enabled, waiting for connect...");
+
+		/* USB2 connect debounce is 100 ms; poll up to ~120 ms. */
+		for (int i = 0; i < 120; i++) {
+			k_busy_wait(1000);
+			portsc = xhci_portsc_read(cfg);
+			if (portsc & XHCI_PORTSC_CCS) {
+				break;
+			}
+		}
+	}
+
 	if (!(portsc & XHCI_PORTSC_CCS)) {
-		LOG_ERR("No device connected for port reset");
+		LOG_ERR("No device connected for port reset (PORTSC=0x%08x)",
+			portsc);
 		return -ENODEV;
 	}
 
@@ -962,10 +1057,10 @@ static int xhci_enable_slot(const struct uhc_dwc3_config *cfg, uint8_t *slot_id)
 	uint32_t crcr_lo = xhci_op_read(cfg, XHCI_CRCR_LO);
 	uint32_t crcr_hi = xhci_op_read(cfg, XHCI_CRCR_HI);
 
-	LOG_INF("Enable Slot: cmd_ring addr=%p, CRCR=0x%08x:%08x",
-		(void *)cmd_ring, crcr_hi, crcr_lo);
-	LOG_INF("Enable Slot: evt_ring addr=%p, enq=%u cycle=%u",
-		(void *)evt_ring, cmd_ring_enq, cmd_ring_cycle);
+	LOG_INF("Enable Slot: dma.cmd_ring addr=%p, CRCR=0x%08x:%08x",
+		(void *)dma.cmd_ring, crcr_hi, crcr_lo);
+	LOG_INF("Enable Slot: dma.evt_ring addr=%p, enq=%u cycle=%u",
+		(void *)dma.evt_ring, cmd_ring_enq, cmd_ring_cycle);
 	LOG_INF("Enable Slot: USBCMD=0x%08x USBSTS=0x%08x",
 		xhci_op_read(cfg, XHCI_USBCMD),
 		xhci_op_read(cfg, XHCI_USBSTS));
@@ -976,7 +1071,7 @@ static int xhci_enable_slot(const struct uhc_dwc3_config *cfg, uint8_t *slot_id)
 	cmd_ring_enqueue(0, 0, 0, TRB_TYPE(TRB_ENABLE_SLOT));
 
 	LOG_INF("Enqueued TRB at idx=%u: ctrl=0x%08x",
-		enq_idx, cmd_ring[enq_idx].control);
+		enq_idx, dma.cmd_ring[enq_idx].control);
 
 	/* Ring host controller doorbell (slot 0, target 0) */
 	xhci_ring_doorbell(cfg, 0, 0);
@@ -992,8 +1087,8 @@ static int xhci_enable_slot(const struct uhc_dwc3_config *cfg, uint8_t *slot_id)
 	LOG_INF("Event ring (deq=%u cycle=%u):", evt_ring_deq, evt_ring_cycle);
 	for (int i = 0; i < 4; i++) {
 		LOG_INF("  evt[%d]: param=0x%08x:%08x sts=0x%08x ctrl=0x%08x",
-			i, evt_ring[i].param_hi, evt_ring[i].param_lo,
-			evt_ring[i].status, evt_ring[i].control);
+			i, dma.evt_ring[i].param_hi, dma.evt_ring[i].param_lo,
+			dma.evt_ring[i].status, dma.evt_ring[i].control);
 	}
 
 	/* Wait for Command Completion Event */
@@ -1007,7 +1102,7 @@ static int xhci_enable_slot(const struct uhc_dwc3_config *cfg, uint8_t *slot_id)
 		LOG_INF("Final event ring:");
 		for (int i = 0; i < 4; i++) {
 			LOG_INF("  evt[%d]: ctrl=0x%08x sts=0x%08x",
-				i, evt_ring[i].control, evt_ring[i].status);
+				i, dma.evt_ring[i].control, dma.evt_ring[i].status);
 		}
 		return -ETIMEDOUT;
 	}
@@ -1075,9 +1170,9 @@ static int xhci_disable_slot(const struct uhc_dwc3_config *cfg, uint8_t slot_id)
 	evt_ring_update_erdp(cfg);
 
 	/* Clear DCBAA entry */
-	dcbaa[slot_id * 2] = 0;
-	dcbaa[slot_id * 2 + 1] = 0;
-	sys_cache_data_flush_range(dcbaa, sizeof(dcbaa));
+	dma.dcbaa[slot_id * 2] = 0;
+	dma.dcbaa[slot_id * 2 + 1] = 0;
+	sys_cache_data_flush_range(dma.dcbaa, sizeof(dma.dcbaa));
 
 	return (comp == TRB_COMP_SUCCESS) ? 0 : -EIO;
 }
@@ -1090,16 +1185,16 @@ static int xhci_address_device(const struct uhc_dwc3_config *cfg,
 	struct xhci_trb *evt;
 
 	/* Clear contexts */
-	memset(input_ctx_buf, 0, sizeof(input_ctx_buf));
-	memset(dev_ctx_buf, 0, sizeof(dev_ctx_buf));
+	memset(dma.input_ctx_buf, 0, sizeof(dma.input_ctx_buf));
+	memset(dma.dev_ctx_buf, 0, sizeof(dma.dev_ctx_buf));
 
 	/* Input Control Context (offset 0): add Slot (bit 0) and EP0 (bit 1) */
-	struct xhci_input_ctrl_ctx *icc = (void *)input_ctx_buf;
+	struct xhci_input_ctrl_ctx *icc = (void *)dma.input_ctx_buf;
 
 	icc->add_flags = BIT(0) | BIT(1);
 
 	/* Slot Context (offset 64 bytes) */
-	uint32_t *slot = (uint32_t *)(input_ctx_buf + 64);
+	uint32_t *slot = (uint32_t *)(dma.input_ctx_buf + 64);
 	/* Field 0: Route String=0, Speed, Context Entries=1 (EP0) */
 	uint32_t speed_val;
 
@@ -1119,30 +1214,30 @@ static int xhci_address_device(const struct uhc_dwc3_config *cfg,
 	slot[1] = (1 << 16); /* Root Hub Port = 1 */
 
 	/* EP0 Context (offset 128 bytes) */
-	uint32_t *ep0 = (uint32_t *)(input_ctx_buf + 128);
+	uint32_t *ep0 = (uint32_t *)(dma.input_ctx_buf + 128);
 	/* EP0 is always Control, MaxPacketSize depends on speed */
 	uint16_t mps = (port_speed == XHCI_SPEED_HS) ? 64 :
 		       (port_speed == XHCI_SPEED_LS) ? 8 : 8;
 	/* Field 1: EP Type=4 (Control Bidirectional), CErr=3, MaxPacketSize */
 	ep0[1] = (3 << 1) | (4 << 3) | (mps << 16); /* CErr=3, EPType=Control, MPS */
 	/* Field 2: TR Dequeue Pointer (low) with DCS=1 */
-	ep0[2] = (uint32_t)ep0_ring | 1; /* DCS=1 */
+	ep0[2] = UHC_DMA_ADDR(dma.ep0_ring) | 1; /* DCS=1 */
 	/* Field 3: TR Dequeue Pointer (high) - 0 for 32-bit */
 	ep0[3] = 0;
 	/* Field 4: Average TRB Length = 8 (for control) */
 	ep0[4] = 8;
 
 	/* Set output device context pointer in DCBAA */
-	dcbaa[slot_id * 2] = (uint32_t)dev_ctx_buf;
-	dcbaa[slot_id * 2 + 1] = 0;
+	dma.dcbaa[slot_id * 2] = UHC_DMA_ADDR(dma.dev_ctx_buf);
+	dma.dcbaa[slot_id * 2 + 1] = 0;
 
 	/* Flush input context and DCBAA to SRAM */
-	sys_cache_data_flush_range(input_ctx_buf, sizeof(input_ctx_buf));
-	sys_cache_data_flush_range(dev_ctx_buf, sizeof(dev_ctx_buf));
-	sys_cache_data_flush_range(dcbaa, sizeof(dcbaa));
+	sys_cache_data_flush_range(dma.input_ctx_buf, sizeof(dma.input_ctx_buf));
+	sys_cache_data_flush_range(dma.dev_ctx_buf, sizeof(dma.dev_ctx_buf));
+	sys_cache_data_flush_range(dma.dcbaa, sizeof(dma.dcbaa));
 
 	/* Enqueue Address Device Command */
-	cmd_ring_enqueue((uint32_t)input_ctx_buf, 0, 0,
+	cmd_ring_enqueue(UHC_DMA_ADDR(dma.input_ctx_buf), 0, 0,
 			 TRB_TYPE(TRB_ADDRESS_DEVICE) | (slot_id << 24));
 
 	xhci_ring_doorbell(cfg, 0, 0);
@@ -1167,10 +1262,10 @@ static int xhci_address_device(const struct uhc_dwc3_config *cfg,
 	}
 
 	/* Invalidate output device context cache to read DMA-written data */
-	sys_cache_data_invd_range(dev_ctx_buf, sizeof(dev_ctx_buf));
+	sys_cache_data_invd_range(dma.dev_ctx_buf, sizeof(dma.dev_ctx_buf));
 
 	/* Read back assigned address from output Slot Context */
-	uint32_t *out_slot = (uint32_t *)dev_ctx_buf;
+	uint32_t *out_slot = (uint32_t *)dma.dev_ctx_buf;
 
 	LOG_INF("Device addressed: slot_ctx[3]=0x%08x (addr=%u)",
 		out_slot[3], out_slot[3] & 0xFF);
@@ -1186,8 +1281,8 @@ static int xhci_get_device_descriptor(const struct uhc_dwc3_config *cfg,
 {
 	struct xhci_trb *evt;
 
-	memset(xfer_data_buf, 0, sizeof(xfer_data_buf));
-	sys_cache_data_flush_range(xfer_data_buf, sizeof(xfer_data_buf));
+	memset(dma.xfer_data_buf, 0, sizeof(dma.xfer_data_buf));
+	sys_cache_data_flush_range(dma.xfer_data_buf, sizeof(dma.xfer_data_buf));
 
 	/*
 	 * Setup TRB: GET_DESCRIPTOR(Device, index 0) for 18 bytes.
@@ -1212,7 +1307,7 @@ static int xhci_get_device_descriptor(const struct uhc_dwc3_config *cfg,
 			 TRB_TYPE(TRB_SETUP) | TRB_IDT | TRB_TRT_IN);
 
 	/* Data TRB: point to data buffer, length=18, direction=IN */
-	ep0_ring_enqueue((uint32_t)xfer_data_buf, 0,
+	ep0_ring_enqueue(UHC_DMA_ADDR(dma.xfer_data_buf), 0,
 			 18, /* Transfer Length */
 			 TRB_TYPE(TRB_DATA) | TRB_DIR_IN | TRB_IOC);
 
@@ -1255,9 +1350,9 @@ static int xhci_get_device_descriptor(const struct uhc_dwc3_config *cfg,
 	}
 
 	/* Invalidate data buffer cache to read what USB DMA wrote */
-	sys_cache_data_invd_range(xfer_data_buf, sizeof(xfer_data_buf));
+	sys_cache_data_invd_range(dma.xfer_data_buf, sizeof(dma.xfer_data_buf));
 
-	memcpy(desc, xfer_data_buf, sizeof(*desc));
+	memcpy(desc, dma.xfer_data_buf, sizeof(*desc));
 
 	return 0;
 }
@@ -1305,50 +1400,50 @@ static int xhci_configure_endpoint(const struct uhc_dwc3_config *cfg,
 	/* Init bulk rings */
 	bulk_in_ring_init();
 	bulk_out_ring_init();
-	sys_cache_data_flush_range(bulk_in_ring, sizeof(bulk_in_ring));
-	sys_cache_data_flush_range(bulk_out_ring, sizeof(bulk_out_ring));
+	sys_cache_data_flush_range(dma.bulk_in_ring, sizeof(dma.bulk_in_ring));
+	sys_cache_data_flush_range(dma.bulk_out_ring, sizeof(dma.bulk_out_ring));
 
 	/* Build Input Context */
-	memset(input_ctx_buf, 0, sizeof(input_ctx_buf));
+	memset(dma.input_ctx_buf, 0, sizeof(dma.input_ctx_buf));
 
 	/* Input Control Context: add Slot + bulk EP contexts */
-	struct xhci_input_ctrl_ctx *icc = (void *)input_ctx_buf;
+	struct xhci_input_ctrl_ctx *icc = (void *)dma.input_ctx_buf;
 
 	icc->add_flags = BIT(0) | BIT(dci_in) | BIT(dci_out);
 
 	/* Slot Context: update Context Entries to include new endpoints */
-	uint32_t *slot = (uint32_t *)(input_ctx_buf + 64);
+	uint32_t *slot = (uint32_t *)(dma.input_ctx_buf + 64);
 
 	/* Read current slot context from output and modify */
-	sys_cache_data_invd_range(dev_ctx_buf, sizeof(dev_ctx_buf));
-	memcpy(slot, dev_ctx_buf, 64);
+	sys_cache_data_invd_range(dma.dev_ctx_buf, sizeof(dma.dev_ctx_buf));
+	memcpy(slot, dma.dev_ctx_buf, 64);
 	/* Update Context Entries field (bits [31:27]) */
 	slot[0] = (slot[0] & ~(0x1F << 27)) | (max_dci << 27);
 
 	/* Bulk IN EP Context (at offset 64 * (1 + dci_in)) */
-	uint32_t *ep_in = (uint32_t *)(input_ctx_buf + 64 * (1 + dci_in));
+	uint32_t *ep_in = (uint32_t *)(dma.input_ctx_buf + 64 * (1 + dci_in));
 
 	ep_in[1] = (3 << 1) |                /* CErr = 3 */
 		   (XHCI_EP_TYPE_BULK_IN << 3) | /* EP Type */
 		   (max_packet_size << 16);   /* Max Packet Size */
-	ep_in[2] = (uint32_t)bulk_in_ring | 1; /* TR Dequeue Ptr + DCS=1 */
+	ep_in[2] = UHC_DMA_ADDR(dma.bulk_in_ring) | 1; /* TR Dequeue Ptr + DCS=1 */
 	ep_in[3] = 0;
 	ep_in[4] = 0; /* Average TRB Length (0 = let HW decide) */
 
 	/* Bulk OUT EP Context */
-	uint32_t *ep_out = (uint32_t *)(input_ctx_buf + 64 * (1 + dci_out));
+	uint32_t *ep_out = (uint32_t *)(dma.input_ctx_buf + 64 * (1 + dci_out));
 
 	ep_out[1] = (3 << 1) |
 		    (XHCI_EP_TYPE_BULK_OUT << 3) |
 		    (max_packet_size << 16);
-	ep_out[2] = (uint32_t)bulk_out_ring | 1;
+	ep_out[2] = UHC_DMA_ADDR(dma.bulk_out_ring) | 1;
 	ep_out[3] = 0;
 	ep_out[4] = 0;
 
-	sys_cache_data_flush_range(input_ctx_buf, sizeof(input_ctx_buf));
+	sys_cache_data_flush_range(dma.input_ctx_buf, sizeof(dma.input_ctx_buf));
 
 	/* Enqueue Configure Endpoint Command */
-	cmd_ring_enqueue((uint32_t)input_ctx_buf, 0, 0,
+	cmd_ring_enqueue(UHC_DMA_ADDR(dma.input_ctx_buf), 0, 0,
 			 TRB_TYPE(TRB_CONFIG_EP) | (slot_id << 24));
 
 	xhci_ring_doorbell(cfg, 0, 0);
@@ -1383,16 +1478,16 @@ static int xhci_bulk_transfer_out(const struct uhc_dwc3_config *cfg,
 	struct xhci_trb *evt;
 	uint8_t dci = ep_to_dci(ep_addr);
 
-	if (len > sizeof(bulk_out_buf)) {
-		len = sizeof(bulk_out_buf);
+	if (len > sizeof(dma.bulk_out_buf)) {
+		len = sizeof(dma.bulk_out_buf);
 	}
 
-	memcpy(bulk_out_buf, data, len);
-	sys_cache_data_flush_range(bulk_out_buf, sizeof(bulk_out_buf));
+	memcpy(dma.bulk_out_buf, data, len);
+	sys_cache_data_flush_range(dma.bulk_out_buf, sizeof(dma.bulk_out_buf));
 
-	bulk_ring_enqueue(bulk_out_ring, BULK_RING_SIZE,
+	bulk_ring_enqueue(dma.bulk_out_ring, BULK_RING_SIZE,
 			  &bulk_out_cycle, &bulk_out_enq,
-			  (uint32_t)bulk_out_buf, 0, (uint32_t)len,
+			  UHC_DMA_ADDR(dma.bulk_out_buf), 0, (uint32_t)len,
 			  TRB_TYPE(TRB_NORMAL) | TRB_IOC);
 
 	xhci_ring_doorbell(cfg, slot_id, dci);
@@ -1424,16 +1519,16 @@ static int xhci_bulk_transfer_in(const struct uhc_dwc3_config *cfg,
 	struct xhci_trb *evt;
 	uint8_t dci = ep_to_dci(ep_addr);
 
-	if (len > sizeof(bulk_in_buf)) {
-		len = sizeof(bulk_in_buf);
+	if (len > sizeof(dma.bulk_in_buf)) {
+		len = sizeof(dma.bulk_in_buf);
 	}
 
-	memset(bulk_in_buf, 0, len);
-	sys_cache_data_flush_range(bulk_in_buf, sizeof(bulk_in_buf));
+	memset(dma.bulk_in_buf, 0, len);
+	sys_cache_data_flush_range(dma.bulk_in_buf, sizeof(dma.bulk_in_buf));
 
-	bulk_ring_enqueue(bulk_in_ring, BULK_RING_SIZE,
+	bulk_ring_enqueue(dma.bulk_in_ring, BULK_RING_SIZE,
 			  &bulk_in_cycle, &bulk_in_enq,
-			  (uint32_t)bulk_in_buf, 0, (uint32_t)len,
+			  UHC_DMA_ADDR(dma.bulk_in_buf), 0, (uint32_t)len,
 			  TRB_TYPE(TRB_NORMAL) | TRB_IOC);
 
 	xhci_ring_doorbell(cfg, slot_id, dci);
@@ -1455,11 +1550,11 @@ static int xhci_bulk_transfer_in(const struct uhc_dwc3_config *cfg,
 		return -EIO;
 	}
 
-	sys_cache_data_invd_range(bulk_in_buf, sizeof(bulk_in_buf));
+	sys_cache_data_invd_range(dma.bulk_in_buf, sizeof(dma.bulk_in_buf));
 	int received = (int)(len - residual);
 
 	if (data != NULL && received > 0) {
-		memcpy(data, bulk_in_buf, received);
+		memcpy(data, dma.bulk_in_buf, received);
 	}
 
 	return received;
@@ -1770,11 +1865,11 @@ int uhc_dwc3_enumerate_device(const struct device *dev,
 
 	/* Re-init EP0 ring for clean transfer state */
 	ep0_ring_init();
-	memset(dev_ctx_buf, 0, sizeof(dev_ctx_buf));
-	memset(input_ctx_buf, 0, sizeof(input_ctx_buf));
-	sys_cache_data_flush_range(ep0_ring, sizeof(ep0_ring));
-	sys_cache_data_flush_range(dev_ctx_buf, sizeof(dev_ctx_buf));
-	sys_cache_data_flush_range(input_ctx_buf, sizeof(input_ctx_buf));
+	memset(dma.dev_ctx_buf, 0, sizeof(dma.dev_ctx_buf));
+	memset(dma.input_ctx_buf, 0, sizeof(dma.input_ctx_buf));
+	sys_cache_data_flush_range(dma.ep0_ring, sizeof(dma.ep0_ring));
+	sys_cache_data_flush_range(dma.dev_ctx_buf, sizeof(dma.dev_ctx_buf));
+	sys_cache_data_flush_range(dma.input_ctx_buf, sizeof(dma.input_ctx_buf));
 
 	ret = xhci_port_reset(cfg);
 	if (ret) {
@@ -1861,8 +1956,8 @@ int uhc_dwc3_setup_device(const struct device *dev,
 
 	LOG_INF("Config descriptor: total_len=%u num_ifaces=%u", total_len, cfg_hdr[4]);
 
-	if (total_len > sizeof(xfer_data_buf)) {
-		total_len = sizeof(xfer_data_buf);
+	if (total_len > sizeof(dma.xfer_data_buf)) {
+		total_len = sizeof(dma.xfer_data_buf);
 	}
 
 	/* Now get the full configuration descriptor */

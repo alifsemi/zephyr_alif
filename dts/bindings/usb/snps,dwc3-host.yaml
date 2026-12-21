@@ -33,3 +33,12 @@ properties:
     required: true
     description: |
       Number of configured OUT endpoints including control endpoint.
+
+  memory-region:
+    type: phandle
+    description: |
+      Phandle to a zephyr,memory-region node providing DMA-accessible memory
+      for the controller's xHCI data structures (DCBAA, rings, contexts and
+      transfer buffers). Required on SoCs whose default RAM is not reachable
+      by the USB controller's DMA engine (e.g. CPU-local TCM). When omitted,
+      the structures are placed in ordinary .bss.
