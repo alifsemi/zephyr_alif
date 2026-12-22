@@ -95,4 +95,4 @@ struct alif_flash_ospi_dev_data {
 	uint32_t cmd_buf[OSPI_FLASH_CMD_BUF]; /* CMD + DATA Buffer */
 };
 
-#endif /* __FLASH_ALIF_OSPI_H__ */
+#endif /* __FLASH_OSPI_IS25WX_H__ */

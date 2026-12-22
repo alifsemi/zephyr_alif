@@ -8,6 +8,7 @@
 
 #include <string.h>
 #include <zephyr/drivers/flash.h>
+#include <zephyr/drivers/flash/alif_flash_api_extensions.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/drivers/pinctrl.h>
@@ -259,7 +260,9 @@ out:
 static int flash_ospi_poll_ready_status(const struct device *dev, k_timeout_t poll_delay,
 				      uint8_t *val, uint32_t timeout_ms)
 {
+	const struct alif_flash_ospi_dev_data *data = dev->data;
 	k_timepoint_t deadline = sys_timepoint_calc(K_MSEC(timeout_ms));
+	uint32_t retries = DIV_ROUND_UP(timeout_ms * 1000U, OSPI_POLL_INTERVAL_US);
 	int ret;
 
 	do {
@@ -274,6 +277,15 @@ static int flash_ospi_poll_ready_status(const struct device *dev, k_timeout_t po
 
 		if (sys_timepoint_expired(deadline)) {
 			return -ETIMEDOUT;
+		}
+
+		/* System resume can run with interrupts locked and ticks stopped. */
+		if (data->poll_mode) {
+			if (--retries == 0U) {
+				return -ETIMEDOUT;
+			}
+			k_busy_wait(OSPI_POLL_INTERVAL_US);
+			continue;
 		}
 
 		k_timeout_t remaining = sys_timepoint_timeout(deadline);
@@ -404,6 +416,81 @@ static int flash_ospi_prepare_write(const struct device *dev)
 	ret = set_write_enable(dev, OSPI_DFS_BITS_16);
 	return ret;
 }
+
+#ifdef CONFIG_ALIF_OSPI_FLASH_XIP
+/* Acquire exclusive access and enable memory-mapped XiP reads at runtime. */
+static int flash_ospi_is25wx_xip_enable(const struct device *dev)
+{
+	struct alif_flash_ospi_dev_data *dev_data = dev->data;
+	uint8_t val;
+	int ret;
+
+	if ((dev_data->ISSI_Flags & FLASH_POWER) == 0U) {
+		return -ENODEV;
+	}
+
+	ret = k_sem_take(&dev_data->sem,
+			 dev_data->poll_mode ? K_NO_WAIT : K_MSEC(OSPI_LOCK_TIMEOUT_MS));
+	if (ret != 0) {
+		return ret;
+	}
+
+	/* A timed-out program or erase may still be in progress. */
+	dev_data->trans_conf.frame_size = OSPI_DFS_BITS_16;
+	ret = flash_ospi_poll_ready_status(dev, K_USEC(OSPI_POLL_INTERVAL_US),
+					 &val, OSPI_READY_TIMEOUT_MS);
+	if (ret != 0) {
+		k_sem_give(&dev_data->sem);
+		return ret;
+	}
+
+	ret = alif_hal_ospi_xip_enable(dev_data->ospi_handle);
+	if (ret != 0) {
+		ret = err_map_alif_hal_to_zephyr(ret);
+		k_sem_give(&dev_data->sem);
+	}
+
+	return ret;
+}
+
+/*
+ * Disable memory-mapped XiP access at runtime and release exclusive access.
+ */
+static int flash_ospi_is25wx_xip_disable(const struct device *dev)
+{
+	struct alif_flash_ospi_dev_data *dev_data = dev->data;
+	int ret;
+
+	ret = alif_hal_ospi_xip_disable(dev_data->ospi_handle);
+	if (ret != 0) {
+		ret = err_map_alif_hal_to_zephyr(ret);
+		return ret;
+	}
+
+	k_sem_give(&dev_data->sem);
+	return 0;
+}
+#endif /* CONFIG_ALIF_OSPI_FLASH_XIP */
+
+#ifdef CONFIG_FLASH_EX_OP_ENABLED
+static int flash_is25wx_ex_op(const struct device *dev, uint16_t code,
+			      const uintptr_t in, void *out)
+{
+	ARG_UNUSED(in);
+	ARG_UNUSED(out);
+
+	switch (code) {
+#ifdef CONFIG_ALIF_OSPI_FLASH_XIP
+	case FLASH_ALIF_EX_OP_XIP_ENABLE:
+		return flash_ospi_is25wx_xip_enable(dev);
+	case FLASH_ALIF_EX_OP_XIP_DISABLE:
+		return flash_ospi_is25wx_xip_disable(dev);
+#endif
+	default:
+		return -ENOTSUP;
+	}
+}
+#endif /* CONFIG_FLASH_EX_OP_ENABLED */
 
 /*
  * Octal DDR alignment requirements (from ISSI IS25WX datasheet):
@@ -1379,9 +1466,16 @@ static int flash_is25wx_ospi_init(const struct device *dev)
 
 	dev_data->ISSI_Flags |= FLASH_POWER;
 
-	if (IS_ENABLED(CONFIG_ALIF_OSPI_FLASH_XIP)) {
-		alif_hal_ospi_xip_enable(dev_data->ospi_handle);
+#ifdef CONFIG_ALIF_OSPI_FLASH_XIP_FORCE_ON_INIT
+	/*
+	 * Enable XiP at startup for applications that read ML models directly from flash.
+	 * Remove this workaround once these applications enable XiP via flash_ex_op().
+	 */
+	ret = flash_ospi_is25wx_xip_enable(dev);
+	if (ret != 0) {
+		dev_data->ISSI_Flags &= ~FLASH_POWER;
 	}
+#endif
 
 	return ret;
 }
@@ -1395,7 +1489,10 @@ static int flash_is25wx_ospi_suspend(const struct device *dev)
 	struct alif_flash_ospi_dev_data *dev_data = dev->data;
 
 	if (IS_ENABLED(CONFIG_ALIF_OSPI_FLASH_XIP)) {
-		alif_hal_ospi_xip_disable(dev_data->ospi_handle);
+		ret = alif_hal_ospi_xip_disable(dev_data->ospi_handle);
+		if (ret != 0) {
+			return err_map_alif_hal_to_zephyr(ret);
+		}
 	}
 
 	ret = alif_hal_ospi_deinit(dev_data->ospi_handle);
@@ -1510,7 +1607,9 @@ static const struct flash_driver_api flash_alif_ospi_driver_api = {
 #ifdef CONFIG_FLASH_PAGE_LAYOUT
 	.page_layout = flash_alif_ospi_page_layout,
 #endif
-
+#ifdef CONFIG_FLASH_EX_OP_ENABLED
+	.ex_op = flash_is25wx_ex_op,
+#endif
 };
 
 struct alif_flash_ospi_config alif_flash_ospi_config = {
