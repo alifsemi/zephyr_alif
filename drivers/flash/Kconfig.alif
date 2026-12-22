@@ -28,6 +28,7 @@ config OSPI_FLASH_MX66UW
 	bool "Macronix MX66UW (1G/2G)"
 	depends on DT_HAS_MXICY_MX66UW_FLASH_ENABLED
 	default y
+	select FLASH_HAS_EX_OP
 	help
 	  Enables Macronix MX66UW flash driver.
 
@@ -35,6 +36,7 @@ config OSPI_FLASH_IS25WX
 	bool "ISSI IS25WX (128/256/512)"
 	depends on DT_HAS_ISSI_XSPI_FLASH_CONTROLLER_ENABLED
 	default y
+	select FLASH_HAS_EX_OP
 	help
 	  Enables ISSI IS25WX flash driver.
 
@@ -62,8 +64,18 @@ config FLASH_PREPARE_CMD_LEN
 	  Configure prepare command length.
 
 config ALIF_OSPI_FLASH_XIP
-	bool "Enable XiP mode"
+	bool "Enable runtime XiP support"
+	depends on FLASH_EX_OP_ENABLED
 	help
-	  Enable XiP mode of Flash at initialization.
+	  Enable runtime XiP access through flash_ex_op().
+
+config ALIF_OSPI_FLASH_XIP_FORCE_ON_INIT
+	bool "Enable XiP during flash initialization"
+	depends on ALIF_OSPI_FLASH_XIP
+	default n
+	help
+	  Start with exclusive memory-mapped access, for example when an ML
+	  model resides in external flash. Disable XiP through flash_ex_op()
+	  before using indirect reads, writes or erases.
 
 endif # OSPI_FLASH
