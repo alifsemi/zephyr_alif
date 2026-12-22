@@ -8,6 +8,7 @@
 
 #include <string.h>
 #include <zephyr/drivers/flash.h>
+#include <zephyr/drivers/flash/alif_flash_api_extensions.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/drivers/pinctrl.h>
@@ -826,6 +827,10 @@ static int flash_mx66uw_erase(const struct device *dev, off_t addr, size_t len)
 	return ret;
 }
 
+#ifdef CONFIG_ALIF_OSPI_FLASH_XIP_FORCE_ON_INIT
+static int flash_mx66uw_xip_enable(const struct device *dev);
+#endif
+
 static int flash_mx66uw_ospi_init(const struct device *dev)
 {
 	int ret, dfs;
@@ -952,22 +957,79 @@ static int flash_mx66uw_ospi_init(const struct device *dev)
 		return ret;
 	}
 
-	/* Read status with timeout */
+#ifdef CONFIG_ALIF_OSPI_FLASH_XIP_FORCE_ON_INIT
+	/* The XiP helper also checks readiness after configuring the flash. */
+	ret = flash_mx66uw_xip_enable(dev);
+#else
 	ret = poll_read_status_reg(dev_data, MX_REG_READ_POLL_TIMEOUT_100_MS);
+#endif
+	return ret;
+}
+
+#ifdef CONFIG_ALIF_OSPI_FLASH_XIP
+/* Acquire exclusive access and enable memory-mapped XiP reads at runtime. */
+static int flash_mx66uw_xip_enable(const struct device *dev)
+{
+	struct mx_flash_ospi_dev_data *dev_data = dev->data;
+	int ret;
+
+	ret = k_sem_take(&dev_data->sem, K_MSEC(MAX_SEM_TIMEOUT));
 	if (ret != 0) {
 		return ret;
 	}
 
-	if (IS_ENABLED(CONFIG_ALIF_OSPI_FLASH_XIP)) {
-		ret = alif_hal_ospi_xip_enable(dev_data->ospi_handle);
-		if (ret != 0) {
-			ret = err_map_alif_hal_to_zephyr(ret);
-		}
+	dev_data->trans_conf.frame_size = OSPI_DFS_BITS_16;
+	ret = poll_read_status_reg(dev_data, MX_REG_READ_POLL_TIMEOUT_100_MS);
+	if (ret != 0) {
+		k_sem_give(&dev_data->sem);
+		return ret;
+	}
+
+	ret = alif_hal_ospi_xip_enable(dev_data->ospi_handle);
+	if (ret != 0) {
+		ret = err_map_alif_hal_to_zephyr(ret);
+		k_sem_give(&dev_data->sem);
 	}
 
 	return ret;
 }
 
+/* Disable runtime XiP access before releasing the device. */
+static int flash_mx66uw_xip_disable(const struct device *dev)
+{
+	struct mx_flash_ospi_dev_data *dev_data = dev->data;
+	int ret;
+
+	ret = alif_hal_ospi_xip_disable(dev_data->ospi_handle);
+	if (ret != 0) {
+		ret = err_map_alif_hal_to_zephyr(ret);
+		return ret;
+	}
+
+	k_sem_give(&dev_data->sem);
+	return 0;
+}
+#endif /* CONFIG_ALIF_OSPI_FLASH_XIP */
+
+#ifdef CONFIG_FLASH_EX_OP_ENABLED
+static int flash_mx66uw_ex_op(const struct device *dev, uint16_t code,
+			      const uintptr_t in, void *out)
+{
+	ARG_UNUSED(in);
+	ARG_UNUSED(out);
+
+	switch (code) {
+#ifdef CONFIG_ALIF_OSPI_FLASH_XIP
+	case FLASH_ALIF_EX_OP_XIP_ENABLE:
+		return flash_mx66uw_xip_enable(dev);
+	case FLASH_ALIF_EX_OP_XIP_DISABLE:
+		return flash_mx66uw_xip_disable(dev);
+#endif
+	default:
+		return -ENOTSUP;
+	}
+}
+#endif /* CONFIG_FLASH_EX_OP_ENABLED */
 
 #ifdef CONFIG_FLASH_PAGE_LAYOUT
 static void flash_mx66uw_page_layout(const struct device *dev,
@@ -999,7 +1061,9 @@ static const struct flash_driver_api flash_mx66uw_driver_api = {
 #ifdef CONFIG_FLASH_PAGE_LAYOUT
 	.page_layout = flash_mx66uw_page_layout,
 #endif
-
+#ifdef CONFIG_FLASH_EX_OP_ENABLED
+	.ex_op = flash_mx66uw_ex_op,
+#endif
 };
 
 static const struct mx_flash_ospi_config mx_flash_ospi_config = {

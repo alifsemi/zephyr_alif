@@ -28,6 +28,7 @@ config OSPI_FLASH_MX66UW
 	bool "Macronix MX66UW (1G/2G)"
 	depends on DT_HAS_MXICY_MX66UW_FLASH_ENABLED
 	default y
+	select FLASH_HAS_EX_OP
 	help
 	  Enables Macronix MX66UW flash driver.
 
